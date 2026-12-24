@@ -7,3 +7,17 @@
 /build
 .venv/
 *.mda.tar
+
+# Build artifacts and local editor/backup files
+/build-*/
+/_build*/
+/meson-private/
+/meson-logs/
+/compile_commands.json
+*.orig
+*.orig-*
+*.rej
+*.swp
+*~
+__pycache__/
+*.py[cod]
