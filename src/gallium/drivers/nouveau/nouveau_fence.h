@@ -12,6 +12,8 @@
 #define NOUVEAU_FENCE_STATE_FLUSHED   3
 #define NOUVEAU_FENCE_STATE_SIGNALLED 4
 
+#define NOUVEAU_FENCE_BO_POOL_MAX 8
+
 struct util_debug_callback;
 
 struct nouveau_fence_work {
@@ -40,12 +42,15 @@ struct nouveau_fence_list {
    simple_mtx_t lock;
    void (*emit)(struct pipe_context *, uint32_t *sequence, struct nouveau_bo *wait);
    uint32_t (*update)(struct pipe_screen *);
+   struct nouveau_bo *bo_pool[NOUVEAU_FENCE_BO_POOL_MAX];
+   unsigned bo_pool_count;
 };
 
 static inline void
 nouveau_fence_list_init(struct nouveau_fence_list *fence_list)
 {
    simple_mtx_init(&fence_list->lock, mtx_plain);
+   fence_list->bo_pool_count = 0;
 }
 
 static inline void
@@ -53,6 +58,8 @@ nouveau_fence_list_destroy(struct nouveau_fence_list *fence_list)
 {
    simple_mtx_destroy(&fence_list->lock);
 }
+
+void nouveau_fence_list_drain(struct nouveau_screen *screen);
 
 /* unlocked versions, use with care */
 

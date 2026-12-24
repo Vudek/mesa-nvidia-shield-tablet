@@ -59,6 +59,8 @@ struct sampler_info
 {
    struct cso_sampler *cso_samplers[PIPE_MAX_SAMPLERS];
    void *samplers[PIPE_MAX_SAMPLERS];
+   bool changed;
+   int bound_max_sampler;
 };
 
 
@@ -1289,6 +1291,7 @@ cso_restore_compute_samplers(struct cso_context_priv *ctx)
    memcpy(info->cso_samplers, saved->cso_samplers,
           sizeof(info->cso_samplers));
    memcpy(info->samplers, saved->samplers, sizeof(info->samplers));
+   info->changed = true;
 
    for (int i = PIPE_MAX_SAMPLERS - 1; i >= 0; i--) {
       if (info->samplers[i]) {
@@ -1608,24 +1611,69 @@ set_sampler(struct cso_context_priv *ctx, mesa_shader_stage shader_stage,
 }
 
 
+ALWAYS_INLINE static void
+cso_sampler_assign(struct cso_context_priv *ctx, mesa_shader_stage shader_stage,
+                   unsigned idx, struct cso_sampler *cso)
+{
+   struct sampler_info *info = &ctx->samplers[shader_stage];
+   void *data = cso ? cso->data : NULL;
+
+   if (info->cso_samplers[idx] != cso || info->samplers[idx] != data)
+      info->changed = true;
+
+   info->cso_samplers[idx] = cso;
+   info->samplers[idx] = data;
+}
+
+static inline bool
+cso_sampler_state_equal(const struct pipe_sampler_state *a,
+                        const struct pipe_sampler_state *b, size_t size)
+{
+   const uint32_t *wa = (const uint32_t *)a;
+   const uint32_t *wb = (const uint32_t *)b;
+   const size_t words = size / sizeof(uint32_t);
+
+   for (size_t i = 0; i < words; i++) {
+      if (wa[i] != wb[i])
+         return false;
+   }
+   if (size & 3) {
+      const uint8_t *ba = (const uint8_t *)a;
+      const uint8_t *bb = (const uint8_t *)b;
+      for (size_t i = words * sizeof(uint32_t); i < size; i++) {
+         if (ba[i] != bb[i])
+            return false;
+      }
+   }
+   return true;
+}
+
 ALWAYS_INLINE static bool
 cso_set_sampler(struct cso_context_priv *ctx, mesa_shader_stage shader_stage,
                 unsigned idx, const struct pipe_sampler_state *templ,
                 size_t size)
 {
-   struct cso_sampler *cso = set_sampler(ctx, shader_stage, idx, templ, size);
+   struct sampler_info *info = &ctx->samplers[shader_stage];
+   struct cso_sampler *old = info->cso_samplers[idx];
+   struct cso_sampler *cso;
+
+   /* Fast path: the sampler state in this slot is unchanged. */
+   if (old && cso_sampler_state_equal(&old->state, templ, size)) {
+      cso_sampler_assign(ctx, shader_stage, idx, old);
+      return true;
+   }
+
+   cso = set_sampler(ctx, shader_stage, idx, templ, size);
 
    /* If the currently bound sampler is not in the cache free it now */
    if (ctx->base.pipe->screen->caps.disable_custom_border_color_caching) {
-      if (ctx->samplers[shader_stage].cso_samplers[idx] &&
-          sampler_requires_custom_border_color(&ctx->samplers[shader_stage].cso_samplers[idx]->state)) {
-         delete_cso(ctx, ctx->samplers[shader_stage].cso_samplers[idx], CSO_SAMPLER);
-         ctx->samplers[shader_stage].cso_samplers[idx] = NULL;
+      if (old && sampler_requires_custom_border_color(&old->state)) {
+         delete_cso(ctx, old, CSO_SAMPLER);
+         info->cso_samplers[idx] = NULL;
       }
    }
 
-   ctx->samplers[shader_stage].cso_samplers[idx] = cso;
-   ctx->samplers[shader_stage].samplers[idx] = cso->data;
+   cso_sampler_assign(ctx, shader_stage, idx, cso);
    return true;
 }
 
@@ -1665,9 +1713,13 @@ cso_single_sampler_done(struct cso_context *cso,
    if (ctx->max_sampler_seen == -1)
       return;
 
-   ctx->base.pipe->bind_sampler_states(ctx->base.pipe, shader_stage, 0,
-                                  ctx->max_sampler_seen + 1,
-                                  info->samplers);
+   if (info->changed || info->bound_max_sampler != ctx->max_sampler_seen) {
+      ctx->base.pipe->bind_sampler_states(ctx->base.pipe, shader_stage, 0,
+                                     ctx->max_sampler_seen + 1,
+                                     info->samplers);
+      info->changed = false;
+      info->bound_max_sampler = ctx->max_sampler_seen;
+   }
    ctx->max_sampler_seen = -1;
 }
 
@@ -1700,10 +1752,8 @@ set_samplers(struct cso_context_priv *ctx,
       if (last >= 0 &&
           !memcmp(templates[i], templates[last],
                   key_size)) {
-         ctx->samplers[shader_stage].cso_samplers[i] =
-            ctx->samplers[shader_stage].cso_samplers[last];
-         ctx->samplers[shader_stage].samplers[i] =
-            ctx->samplers[shader_stage].samplers[last];
+         cso_sampler_assign(ctx, shader_stage, i,
+                            ctx->samplers[shader_stage].cso_samplers[last]);
       } else {
          /* Look up the sampler state CSO. */
          cso_set_sampler(ctx, shader_stage, i, templates[i], key_size);
@@ -1728,6 +1778,8 @@ cso_set_samplers(struct cso_context *cso,
 {
    struct cso_context_priv *ctx = (struct cso_context_priv *)cso;
    int last;
+
+   ctx->samplers[shader_stage].changed = false;
 
    /* ensure sampler size is a constant for memcmp */
    if (ctx->sampler_format) {
@@ -1764,6 +1816,7 @@ cso_restore_fragment_samplers(struct cso_context_priv *ctx)
    memcpy(info->cso_samplers, saved->cso_samplers,
           sizeof(info->cso_samplers));
    memcpy(info->samplers, saved->samplers, sizeof(info->samplers));
+   info->changed = true;
 
    for (int i = PIPE_MAX_SAMPLERS - 1; i >= 0; i--) {
       if (info->samplers[i]) {

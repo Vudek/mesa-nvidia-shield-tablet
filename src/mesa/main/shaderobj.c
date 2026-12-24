@@ -45,6 +45,43 @@
 #include "util/u_atomic.h"
 #include "util/u_range_remap.h"
 
+void
+_mesa_shader_object_cache_invalidate(struct gl_shared_state *shared, GLuint name)
+{
+   unsigned slot = name & 63u;
+   if (shared->ShaderObjectCache[slot].name == name) {
+      shared->ShaderObjectCache[slot].name = 0;
+      shared->ShaderObjectCache[slot].obj = NULL;
+   }
+}
+
+static void *
+lookup_shader_object(struct gl_context *ctx, GLuint name)
+{
+   struct gl_shared_state *shared = ctx->Shared;
+   const bool lock_hash = shared->RefCount != 1;
+   const unsigned slot = name & 63u;
+   void *obj;
+
+   if (lock_hash)
+      _mesa_HashLockMutex(&shared->ShaderObjects);
+
+   if (shared->ShaderObjectCache[slot].name == name &&
+       shared->ShaderObjectCache[slot].obj) {
+      obj = shared->ShaderObjectCache[slot].obj;
+   } else {
+      obj = _mesa_HashLookupLocked(&shared->ShaderObjects, name);
+      if (obj) {
+         shared->ShaderObjectCache[slot].name = name;
+         shared->ShaderObjectCache[slot].obj = obj;
+      }
+   }
+
+   if (lock_hash)
+      _mesa_HashUnlockMutex(&shared->ShaderObjects);
+   return obj;
+}
+
 /**********************************************************************/
 /*** Shader object functions                                        ***/
 /**********************************************************************/
@@ -73,10 +110,15 @@ _reference_shader(struct gl_context *ctx, struct gl_shader **ptr,
 
       if (p_atomic_dec_zero(&old->RefCount)) {
          if (old->Name != 0) {
-            if (skip_locking)
+            if (skip_locking) {
                _mesa_HashRemoveLocked(&ctx->Shared->ShaderObjects, old->Name);
-            else
-               _mesa_HashRemove(&ctx->Shared->ShaderObjects, old->Name);
+               _mesa_shader_object_cache_invalidate(ctx->Shared, old->Name);
+            } else {
+               _mesa_HashLockMutex(&ctx->Shared->ShaderObjects);
+               _mesa_HashRemoveLocked(&ctx->Shared->ShaderObjects, old->Name);
+               _mesa_shader_object_cache_invalidate(ctx->Shared, old->Name);
+               _mesa_HashUnlockMutex(&ctx->Shared->ShaderObjects);
+            }
          }
          _mesa_delete_shader(ctx, old);
       }
@@ -152,7 +194,7 @@ _mesa_lookup_shader(struct gl_context *ctx, GLuint name)
 {
    if (name) {
       struct gl_shader *sh = (struct gl_shader *)
-         _mesa_HashLookup(&ctx->Shared->ShaderObjects, name);
+         lookup_shader_object(ctx, name);
       /* Note that both gl_shader and gl_shader_program objects are kept
        * in the same hash table.  Check the object's type to be sure it's
        * what we're expecting.
@@ -178,7 +220,7 @@ _mesa_lookup_shader_err(struct gl_context *ctx, GLuint name, const char *caller)
    }
    else {
       struct gl_shader *sh = (struct gl_shader *)
-         _mesa_HashLookup(&ctx->Shared->ShaderObjects, name);
+         lookup_shader_object(ctx, name);
       if (!sh) {
          _mesa_error(ctx, GL_INVALID_VALUE, "%s", caller);
          return NULL;
@@ -252,8 +294,10 @@ _mesa_reference_shader_program_(struct gl_context *ctx,
 
       if (p_atomic_dec_zero(&old->RefCount)) {
          _mesa_HashLockMutex(&ctx->Shared->ShaderObjects);
-         if (old->Name != 0)
-	         _mesa_HashRemoveLocked(&ctx->Shared->ShaderObjects, old->Name);
+         if (old->Name != 0) {
+            _mesa_HashRemoveLocked(&ctx->Shared->ShaderObjects, old->Name);
+            _mesa_shader_object_cache_invalidate(ctx->Shared, old->Name);
+         }
          _mesa_delete_shader_program(ctx, old);
          _mesa_HashUnlockMutex(&ctx->Shared->ShaderObjects);
       }
@@ -418,7 +462,7 @@ _mesa_lookup_shader_program(struct gl_context *ctx, GLuint name)
    struct gl_shader_program *shProg;
    if (name) {
       shProg = (struct gl_shader_program *)
-         _mesa_HashLookup(&ctx->Shared->ShaderObjects, name);
+         lookup_shader_object(ctx, name);
       /* Note that both gl_shader and gl_shader_program objects are kept
        * in the same hash table.  Check the object's type to be sure it's
        * what we're expecting.
@@ -445,7 +489,7 @@ _mesa_lookup_shader_program_err_glthread(struct gl_context *ctx, GLuint name,
    }
    else {
       struct gl_shader_program *shProg = (struct gl_shader_program *)
-         _mesa_HashLookup(&ctx->Shared->ShaderObjects, name);
+         lookup_shader_object(ctx, name);
       if (!shProg) {
          _mesa_error_glthread_safe(ctx, GL_INVALID_VALUE, glthread,
                                    "%s", caller);

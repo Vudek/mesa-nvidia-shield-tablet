@@ -496,8 +496,25 @@ tegra_set_framebuffer_state(struct pipe_context *pcontext,
                             const struct pipe_framebuffer_state *fb)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_framebuffer_state unwrapped;
+   unsigned i;
 
-   context->gpu->set_framebuffer_state(context->gpu, fb);
+   if (!fb) {
+      context->gpu->set_framebuffer_state(context->gpu, NULL);
+      return;
+   }
+
+   unwrapped = *fb;
+   for (i = 0; i < unwrapped.nr_cbufs; i++) {
+      if (unwrapped.cbufs[i].texture)
+         unwrapped.cbufs[i].texture =
+            tegra_resource_unwrap(unwrapped.cbufs[i].texture);
+   }
+   if (unwrapped.zsbuf.texture)
+      unwrapped.zsbuf.texture =
+         tegra_resource_unwrap(unwrapped.zsbuf.texture);
+
+   context->gpu->set_framebuffer_state(context->gpu, &unwrapped);
 }
 
 static void
@@ -735,9 +752,12 @@ tegra_clear_render_target(struct pipe_context *pcontext,
                           bool render_condition)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
-   struct tegra_surface *dst = to_tegra_surface(pdst);
+   struct pipe_surface dst = *pdst;
 
-   context->gpu->clear_render_target(context->gpu, dst->gpu, color, dstx,
+   if (dst.texture)
+      dst.texture = tegra_resource_unwrap(dst.texture);
+
+   context->gpu->clear_render_target(context->gpu, &dst, color, dstx,
                                      dsty, width, height, render_condition);
 }
 
@@ -754,9 +774,12 @@ tegra_clear_depth_stencil(struct pipe_context *pcontext,
                           bool render_condition)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
-   struct tegra_surface *dst = to_tegra_surface(pdst);
+   struct pipe_surface dst = *pdst;
 
-   context->gpu->clear_depth_stencil(context->gpu, dst->gpu, flags, depth,
+   if (dst.texture)
+      dst.texture = tegra_resource_unwrap(dst.texture);
+
+   context->gpu->clear_depth_stencil(context->gpu, &dst, flags, depth,
                                      stencil, dstx, dsty, width, height,
                                      render_condition);
 }
@@ -1310,8 +1333,12 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.clear_buffer = tegra_clear_buffer;
    context->base.flush = tegra_flush;
 
-   context->base.create_fence_fd = tegra_create_fence_fd;
-   context->base.fence_server_sync = tegra_fence_server_sync;
+   /* Optional GPU callbacks must remain optional through the wrapper. */
+   if (context->gpu->create_fence_fd)
+      context->base.create_fence_fd = tegra_create_fence_fd;
+
+   if (context->gpu->fence_server_sync)
+      context->base.fence_server_sync = tegra_fence_server_sync;
 
    context->base.create_sampler_view = tegra_create_sampler_view;
    context->base.sampler_view_destroy = tegra_sampler_view_destroy;

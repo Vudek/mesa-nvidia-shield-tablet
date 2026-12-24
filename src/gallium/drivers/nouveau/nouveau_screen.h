@@ -50,6 +50,9 @@ struct nouveau_screen {
 
    struct nouveau_mman *mm_VRAM;
    struct nouveau_mman *mm_GART;
+   /* GK20A only: write-combined GART heap for streaming CPU-written buffers.
+    * NULL on other chips or if the coherent BO interface is unavailable. */
+   struct nouveau_mman *mm_GART_WC;
 
    int64_t cpu_gpu_time_delta;
 

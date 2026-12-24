@@ -82,14 +82,25 @@ void util_set_vertex_buffers_count(struct pipe_vertex_buffer *dst,
                                    const struct pipe_vertex_buffer *src,
                                    unsigned count)
 {
+   const unsigned old_count = *dst_count;
+   unsigned i = 0;
    uint32_t enabled_buffers = 0;
 
-   for (unsigned i = 0; i < *dst_count; i++) {
-      if (dst[i].buffer.resource)
-         enabled_buffers |= (1ull << i);
+   assert(!count || src);
+
+   if (src) {
+      for (; i < count; i++) {
+         if (src[i].buffer.resource)
+            enabled_buffers |= 1u << i;
+
+         if (dst[i].buffer.resource != src[i].buffer.resource)
+            pipe_vertex_buffer_reference(&dst[i], &src[i]);
+         dst[i] = src[i];
+      }
    }
 
-   util_set_vertex_buffers_mask(dst, &enabled_buffers, src, count);
+   for (; i < old_count; i++)
+      pipe_vertex_buffer_unreference(&dst[i]);
 
    *dst_count = util_last_bit(enabled_buffers);
 }

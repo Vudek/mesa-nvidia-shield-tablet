@@ -98,6 +98,14 @@ _mesa_set_varying_vp_inputs(struct gl_context *ctx, GLbitfield varying_inputs)
    }
 }
 
+static ALWAYS_INLINE void
+draw_set_varying_vp_inputs(struct gl_context *ctx)
+{
+   if (unlikely(ctx->VertexProgram._VPModeOptimizesConstantAttribs))
+      _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
+                                 ctx->Array._DrawVAO->_EnabledWithMapMode);
+}
+
 
 /**
  * Set the _DrawVAO and the net enabled arrays.
@@ -1368,8 +1376,7 @@ _mesa_DrawArrays(GLenum mode, GLint start, GLsizei count)
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -1410,8 +1417,7 @@ _mesa_DrawArraysInstancedBaseInstance(GLenum mode, GLint first,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -1440,8 +1446,7 @@ _mesa_MultiDrawArrays(GLenum mode, const GLint *first,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -1608,7 +1613,8 @@ _mesa_validated_drawrangeelements(struct gl_context *ctx,
                          ctx->DrawID == 0;
 
    if (prepared) {
-      st_prepare_stipple_input_prim(ctx->st, mode);
+      if (unlikely(st->emulate_polygon_stipple))
+         st_prepare_stipple_input_prim(ctx->st, mode);
       ST_PIPELINE_RENDER_STATE_MASK(mask);
       st_prepare_draw(ctx, mask);
 
@@ -1712,8 +1718,7 @@ _mesa_DrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -1819,8 +1824,7 @@ _mesa_DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -1893,8 +1897,7 @@ _mesa_DrawElementsInstancedBaseVertexBaseInstance(GLenum mode,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -1920,8 +1923,7 @@ _mesa_DrawElementsUserBuf(const GLvoid *ptr)
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -1963,8 +1965,7 @@ _mesa_DrawElementsUserBufPacked(const GLvoid *ptr)
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2126,8 +2127,7 @@ _mesa_MultiDrawElements(GLenum mode, const GLsizei *count, GLenum type,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2153,8 +2153,7 @@ _mesa_MultiDrawElementsBaseVertex(GLenum mode,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2184,8 +2183,7 @@ _mesa_MultiDrawElementsUserBuf(GLintptr indexBuf, GLenum mode,
    GET_CURRENT_CONTEXT(ctx);
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2244,8 +2242,7 @@ _mesa_DrawTransformFeedbackStreamInstanced(GLenum mode, GLuint name,
 
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2303,8 +2300,7 @@ _mesa_DrawArraysIndirect(GLenum mode, const GLvoid *indirect)
 
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2360,8 +2356,7 @@ _mesa_DrawElementsIndirect(GLenum mode, GLenum type, const GLvoid *indirect)
 
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2385,8 +2380,7 @@ _mesa_MultiDrawArraysIndirect(GLenum mode, const GLvoid *indirect,
 
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2457,8 +2451,7 @@ _mesa_MultiDrawElementsIndirect(GLenum mode, GLenum type,
 
    FLUSH_FOR_DRAW(ctx);
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2562,8 +2555,7 @@ _mesa_MultiDrawArraysIndirectCountARB(GLenum mode, GLintptr indirect,
    if (stride == 0)
       stride = 4 * sizeof(GLuint);      /* sizeof(DrawArraysIndirectCommand) */
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
@@ -2591,8 +2583,7 @@ _mesa_MultiDrawElementsIndirectCountARB(GLenum mode, GLenum type,
    if (stride == 0)
       stride = 5 * sizeof(GLuint);      /* sizeof(DrawElementsIndirectCommand) */
 
-   _mesa_set_varying_vp_inputs(ctx, ctx->VertexProgram._VPModeInputFilter &
-                               ctx->Array._DrawVAO->_EnabledWithMapMode);
+   draw_set_varying_vp_inputs(ctx);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 

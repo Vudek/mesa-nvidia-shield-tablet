@@ -36,6 +36,10 @@
 extern "C" {
 #endif
 
+extern void
+_mesa_shader_object_cache_invalidate(struct gl_shared_state *shared, GLuint name);
+
+
 struct gl_shader_program_data;
 struct gl_linked_shader;
 struct dd_function_table;

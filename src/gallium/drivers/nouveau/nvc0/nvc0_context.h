@@ -34,6 +34,8 @@
 #include "nvc0/nvc0_macros.h"
 
 /* NOTE: must keep NVC0_NEW_3D_...PROG in consecutive bits in this order */
+#define NVC0_STAGING_IDLE_NS (5ull * 1000 * 1000 * 1000)
+
 #define NVC0_NEW_3D_BLEND        (1 << 0)
 #define NVC0_NEW_3D_RASTERIZER   (1 << 1)
 #define NVC0_NEW_3D_ZSA          (1 << 2)
@@ -210,6 +212,7 @@ struct nvc0_context {
    uint16_t constbuf_dirty[6];
    uint16_t constbuf_valid[6];
    uint16_t constbuf_coherent[6];
+   uint8_t constbuf_coherent_stages;
    bool cb_dirty;
 
    struct pipe_vertex_buffer vtxbuf[PIPE_MAX_ATTRIBS];
@@ -226,6 +229,7 @@ struct nvc0_context {
    unsigned num_textures[6];
    uint32_t textures_dirty[6];
    uint32_t textures_coherent[6];
+   uint8_t textures_coherent_stages;
    struct nv50_tsc_entry *samplers[6][PIPE_MAX_SAMPLERS];
    unsigned num_samplers[6];
    uint32_t samplers_dirty[6];
@@ -284,6 +288,37 @@ struct nvc0_context {
    struct util_dynarray global_residents;
 
    uint64_t compute_invocations;
+
+   /* Reusable GART BO for readback transfers larger than the mm slab
+    * pool (>2 MiB), e.g. repeated FBO/screenshot readback. */
+   /* Optional userspace batching of consecutive 3D draws into fewer
+    * DRM_NOUVEAU_GEM_PUSHBUF submissions (0 disables, default env
+    * NOUVEAU_GALLIUM_DRAW_BATCH). */
+   uint32_t draw_batch_limit;
+   uint32_t draw_batch_count;
+   bool draw_batch_active;
+   struct nouveau_fence *draw_batch_fence;
+   bool draw_batch_has_text;
+   struct nv04_resource *draw_batch_index_res;
+   uint64_t draw_batch_index_address;
+   uint64_t draw_batch_index_limit;
+   unsigned draw_batch_index_format;
+
+   struct {
+      struct nouveau_bo *bo;
+      uint32_t size;
+      uint64_t last_used_ns;
+   } readback_staging;
+
+   /* Two reusable write-combined GART BOs for upload-only transfers
+    * larger than the mm slab pool; fenced GPU reads allow CPU reuse. */
+   struct nvc0_staging_bo {
+      struct nouveau_bo *bo;
+      struct nouveau_fence *fence;
+      uint32_t size;
+      uint64_t last_used_ns;
+   } upload_staging[2];
+   unsigned upload_staging_next;
 };
 
 static inline struct nvc0_context *
@@ -337,6 +372,7 @@ struct pipe_context *nvc0_create(struct pipe_screen *, void *, unsigned flags);
 void nvc0_bufctx_fence(struct nvc0_context *, struct nouveau_bufctx *,
                        bool on_flush);
 MUST_CHECK bool nvc0_default_kick_notify(struct nouveau_context *);
+void nvc0_batch_flush(struct nvc0_context *);
 const void *nvc0_get_sample_locations(unsigned);
 
 /* nvc0_draw.c */

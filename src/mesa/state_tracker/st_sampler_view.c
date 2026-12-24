@@ -541,11 +541,13 @@ st_get_texture_sampler_view_from_stobj(struct st_context *st,
 
    enum pipe_format format = st_get_sampler_view_format(st, texObj,
                                                         srgb_skip_decode);
-   simple_mtx_lock(&texObj->validate_mutex);
-   sv = st_texture_get_current_sampler_view(st, texObj, format);
 
-   if (sv &&
-       sv->glsl130_or_later == glsl130_or_later) {
+   /* The sampler_views container is replaced with release semantics and old
+    * containers stay alive, so reading this context's own view needs no lock
+    * (see gl_texture_object::sampler_views). Only modifications take
+    * validate_mutex. */
+   sv = st_texture_get_current_sampler_view(st, texObj, format);
+   if (sv && sv->glsl130_or_later == glsl130_or_later) {
       /* Debug check: make sure that the sampler view's parameters are
        * what they're supposed to be.
        */
@@ -564,6 +566,13 @@ st_get_texture_sampler_view_from_stobj(struct st_context *st,
       assert(texObj->layer_override < 0 ||
              (texObj->layer_override == view->u.tex.first_layer &&
               texObj->layer_override == view->u.tex.last_layer));
+      return view;
+   }
+
+   simple_mtx_lock(&texObj->validate_mutex);
+   sv = st_texture_get_current_sampler_view(st, texObj, format);
+   if (sv && sv->glsl130_or_later == glsl130_or_later) {
+      struct pipe_sampler_view *view = sv->view;
       simple_mtx_unlock(&texObj->validate_mutex);
       return view;
    }

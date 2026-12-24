@@ -193,6 +193,9 @@ void nouveau_bufctx_del(struct nouveau_bufctx **);
 struct nouveau_bufref *
 nouveau_bufctx_refn(struct nouveau_bufctx *, int bin, struct nouveau_bo *, uint32_t flags);
 struct nouveau_bufref *
+nouveau_bufctx_refn_unique(struct nouveau_bufctx *, int bin, struct nouveau_bo *,
+                           uint32_t flags, bool *is_new);
+struct nouveau_bufref *
 nouveau_bufctx_mthd(struct nouveau_bufctx *, int bin,  uint32_t packet, struct nouveau_bo *,
                     uint64_t data, uint32_t flags, uint32_t vor, uint32_t tor);
 void nouveau_bufctx_reset(struct nouveau_bufctx *, int bin);

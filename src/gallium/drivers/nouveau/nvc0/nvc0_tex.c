@@ -543,6 +543,15 @@ nvc0_validate_tic(struct nvc0_context *nvc0, int s)
    return need_flush;
 }
 
+static ATTRIBUTE_NOINLINE void
+nvc0_invalidate_removed_textures(struct nvc0_context *nvc0, unsigned s, unsigned i)
+{
+   for (; i < nvc0->state.num_textures[s]; ++i) {
+      nvc0->tex_handles[s][i] |= NVE4_TIC_ENTRY_INVALID;
+      nvc0->textures_dirty[s] |= 1 << i;
+   }
+}
+
 static bool
 nve4_validate_tic(struct nvc0_context *nvc0, unsigned s)
 {
@@ -584,10 +593,8 @@ nve4_validate_tic(struct nvc0_context *nvc0, unsigned s)
       if (dirty)
          BCTX_REFN(nvc0->bufctx_3d, 3D_TEX(s, i), res, RD);
    }
-   for (; i < nvc0->state.num_textures[s]; ++i) {
-      nvc0->tex_handles[s][i] |= NVE4_TIC_ENTRY_INVALID;
-      nvc0->textures_dirty[s] |= 1 << i;
-   }
+   if (i < nvc0->state.num_textures[s])
+      nvc0_invalidate_removed_textures(nvc0, s, i);
 
    nvc0->state.num_textures[s] = nvc0->num_textures[s];
 
@@ -597,10 +604,14 @@ nve4_validate_tic(struct nvc0_context *nvc0, unsigned s)
 void nvc0_validate_textures(struct nvc0_context *nvc0)
 {
    bool need_flush = false;
+   const bool nve4 = nvc0->screen->base.class_3d >= NVE4_3D_CLASS;
    int i;
 
    for (i = 0; i < 5; i++) {
-      if (nvc0->screen->base.class_3d >= NVE4_3D_CLASS)
+      if (!nvc0->textures_dirty[i] &&
+          !nvc0->num_textures[i] && !nvc0->state.num_textures[i])
+         continue;
+      if (nve4)
          need_flush |= nve4_validate_tic(nvc0, i);
       else
          need_flush |= nvc0_validate_tic(nvc0, i);
@@ -722,6 +733,9 @@ void nvc0_validate_samplers(struct nvc0_context *nvc0)
    int i;
 
    for (i = 0; i < 5; i++) {
+      if (!nvc0->samplers_dirty[i] &&
+          !nvc0->num_samplers[i] && !nvc0->state.num_samplers[i])
+         continue;
       if (nvc0->screen->base.class_3d >= NVE4_3D_CLASS)
          need_flush |= nve4_validate_tsc(nvc0, i);
       else

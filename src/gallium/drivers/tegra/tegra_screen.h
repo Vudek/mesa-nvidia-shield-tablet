@@ -25,6 +25,9 @@
 #define TEGRA_SCREEN_H
 
 #include "pipe/p_screen.h"
+#include "util/simple_mtx.h"
+
+struct tegra_scanout_handle;
 
 struct tegra_screen {
    struct pipe_screen base;
@@ -32,6 +35,9 @@ struct tegra_screen {
 
    struct pipe_screen *gpu;
    int gpu_fd;
+
+   simple_mtx_t scanout_lock;
+   struct tegra_scanout_handle *scanout_handles;
 };
 
 static inline struct tegra_screen *

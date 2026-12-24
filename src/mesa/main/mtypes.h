@@ -1751,6 +1751,33 @@ struct gl_array_attrib
    /** Legal array datatypes and the API for which they have been computed */
    GLbitfield LegalTypesMask;
    gl_api LegalTypesMaskAPI;
+
+   /* Small direct-mapped cache of successful validate_array_format() calls. */
+   struct gl_format_validation_cache_entry {
+      GLenum16 type;
+      GLenum16 format;
+      GLint sizeMin;
+      GLint sizeMax;
+      GLint size;
+      GLbitfield legalTypesMask;
+      GLbitfield computedLegalTypesMask;
+      GLuint relativeOffset;
+      gl_api api;
+      uint8_t flags;
+      bool valid;
+   } FormatValidationCache[8];
+
+   /* Small direct-mapped cache of successful glVertexAttribPointer()
+    * validation results, keyed by attribute index. */
+   struct gl_vertex_attrib_pointer_cache_entry {
+      GLuint index;
+      GLint size;
+      GLsizei stride;
+      GLenum16 type;
+      GLenum16 format;
+      uint8_t flags;
+      bool valid;
+   } VertexAttribPointerCache[8];
 };
 
 
@@ -2443,6 +2470,18 @@ struct gl_shared_state
 
    struct _mesa_HashTable DisplayList;	   /**< Display lists hash table */
    struct _mesa_HashTable TexObjects;	   /**< Texture objects hash table */
+
+   /* Direct-mapped texture-name lookup cache for bind-heavy workloads. */
+   struct gl_texture_object_cache_entry {
+      GLuint name;
+      struct gl_texture_object *obj;
+   } TexObjectCache[64];
+
+   /* Direct-mapped shader/program-name lookup cache. */
+   struct gl_shader_object_cache_entry {
+      GLuint name;
+      void *obj;
+   } ShaderObjectCache[64];
 
    /** Default texture objects (shared by all texture units) */
    struct gl_texture_object *DefaultTex[NUM_TEXTURE_TARGETS];

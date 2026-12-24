@@ -216,6 +216,8 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
    bool m2mf;
    unsigned dst_layer = dstz, src_layer = src_box->z;
 
+   nvc0_batch_flush(nvc0);
+
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
       nouveau_copy_buffer(&nvc0->base,
                           nv04_resource(dst), dstx,
@@ -300,6 +302,8 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
    unsigned z;
 
    assert(dst->texture->target != PIPE_BUFFER);
+
+   nvc0_batch_flush(nvc0);
 
    if (!PUSH_SPACE(push, 32 + sf->depth))
       return;
@@ -529,6 +533,8 @@ nvc0_clear_buffer(struct pipe_context *pipe,
    enum pipe_format dst_fmt;
    unsigned width, height, elements;
 
+   nvc0_batch_flush(nvc0);
+
    assert(res->target == PIPE_BUFFER);
    assert(nouveau_bo_memtype(buf->bo) == 0);
 
@@ -663,6 +669,8 @@ nvc0_clear_depth_stencil_internal(struct pipe_context *pipe,
 
    assert(dst->texture->target != PIPE_BUFFER);
 
+   nvc0_batch_flush(nvc0);
+
    if (!PUSH_SPACE(push, 32 + sf->depth))
       return;
 
@@ -748,6 +756,8 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
    struct pipe_framebuffer_state *fb = &nvc0->framebuffer;
    unsigned i, j, k;
    uint32_t mode = 0;
+
+   nvc0_batch_flush(nvc0);
 
    simple_mtx_lock(&nvc0->screen->state_lock);
 
@@ -1699,6 +1709,8 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
                          "Blit with zero-size src or dst box");
       return;
    }
+
+   nvc0_batch_flush(nvc0);
 
    if (util_format_is_depth_or_stencil(info->dst.resource->format)) {
       if (!(info->mask & PIPE_MASK_ZS))

@@ -33,17 +33,28 @@
 static bool
 _nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *debug);
 
-bool
-nouveau_fence_new(struct nouveau_context *nv, struct nouveau_fence **fence)
+static bool
+nouveau_fence_new_locked(struct nouveau_context *nv, struct nouveau_fence **fence)
 {
-   struct nouveau_fence *new_fence = CALLOC_STRUCT(nouveau_fence);
+   struct nouveau_fence_list *fence_list = &nv->screen->fence;
+   struct nouveau_fence *new_fence;
+
+   simple_mtx_assert_locked(&fence_list->lock);
+
+   new_fence = CALLOC_STRUCT(nouveau_fence);
    if (!new_fence)
       return false;
 
-   int ret = nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART, 0x1000, 0x1000, NULL, &new_fence->bo);
-   if (ret) {
-      FREE(new_fence);
-      return false;
+   if (fence_list->bo_pool_count) {
+      new_fence->bo = fence_list->bo_pool[--fence_list->bo_pool_count];
+      fence_list->bo_pool[fence_list->bo_pool_count] = NULL;
+   } else {
+      int ret = nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART, 0x1000,
+                               0x1000, NULL, &new_fence->bo);
+      if (ret) {
+         FREE(new_fence);
+         return false;
+      }
    }
 
    new_fence->screen = nv->screen;
@@ -53,6 +64,53 @@ nouveau_fence_new(struct nouveau_context *nv, struct nouveau_fence **fence)
 
    *fence = new_fence;
    return true;
+}
+
+bool
+nouveau_fence_new(struct nouveau_context *nv, struct nouveau_fence **fence)
+{
+   struct nouveau_fence_list *fence_list = &nv->screen->fence;
+   bool ret;
+
+   simple_mtx_lock(&fence_list->lock);
+   ret = nouveau_fence_new_locked(nv, fence);
+   simple_mtx_unlock(&fence_list->lock);
+   return ret;
+}
+
+static void
+nouveau_fence_bo_put_locked(struct nouveau_screen *screen,
+                            struct nouveau_bo *bo)
+{
+   struct nouveau_fence_list *fence_list = &screen->fence;
+
+   simple_mtx_assert_locked(&fence_list->lock);
+
+   if (bo && fence_list->bo_pool_count < NOUVEAU_FENCE_BO_POOL_MAX) {
+      fence_list->bo_pool[fence_list->bo_pool_count++] = bo;
+      return;
+   }
+   nouveau_bo_ref(NULL, &bo);
+}
+
+void
+nouveau_fence_list_drain(struct nouveau_screen *screen)
+{
+   struct nouveau_fence_list *fence_list = &screen->fence;
+   struct nouveau_bo *bo[NOUVEAU_FENCE_BO_POOL_MAX];
+   unsigned i, n;
+
+   simple_mtx_lock(&fence_list->lock);
+   n = fence_list->bo_pool_count;
+   fence_list->bo_pool_count = 0;
+   for (i = 0; i < n; ++i) {
+      bo[i] = fence_list->bo_pool[i];
+      fence_list->bo_pool[i] = NULL;
+   }
+   simple_mtx_unlock(&fence_list->lock);
+
+   for (i = 0; i < n; ++i)
+      nouveau_bo_ref(NULL, &bo[i]);
 }
 
 static void
@@ -121,12 +179,20 @@ nouveau_fence_del(struct nouveau_fence *fence)
       }
    }
 
-   if (!list_is_empty(&fence->work)) {
+   bool had_pending_work = !list_is_empty(&fence->work);
+   if (had_pending_work) {
       debug_printf("WARNING: deleting fence with work still pending !\n");
       nouveau_fence_trigger_work(fence);
    }
 
-   nouveau_bo_ref(NULL, &fence->bo);
+   if (fence->bo) {
+      if (fence->state == NOUVEAU_FENCE_STATE_SIGNALLED &&
+          !had_pending_work && !fence->screen->disable_fences)
+         nouveau_fence_bo_put_locked(fence->screen, fence->bo);
+      else
+         nouveau_bo_ref(NULL, &fence->bo);
+      fence->bo = NULL;
+   }
    FREE(fence);
 }
 
@@ -298,7 +364,7 @@ _nouveau_fence_next(struct nouveau_context *nv)
 
    _nouveau_fence_ref(NULL, &nv->fence);
 
-   return nouveau_fence_new(nv, &nv->fence);
+   return nouveau_fence_new_locked(nv, &nv->fence);
 }
 
 void
@@ -330,17 +396,20 @@ nouveau_fence_work(struct nouveau_fence *fence,
    /* the fence might get deleted by fence_kick */
    screen = fence->screen;
 
-   simple_mtx_lock(&screen->fence.lock);
+   nouveau_screen_fence_lock(screen);
    list_add(&work->list, &fence->work);
    if (++fence->work_count > 64)
       nouveau_fence_kick(fence);
-   simple_mtx_unlock(&screen->fence.lock);
+   nouveau_screen_fence_unlock(screen);
    return true;
 }
 
 void
 _nouveau_fence_ref(struct nouveau_fence *fence, struct nouveau_fence **ref)
 {
+   if (*ref == fence)
+      return;
+
    if (fence)
       p_atomic_inc(&fence->ref);
 
@@ -359,18 +428,21 @@ nouveau_fence_ref(struct nouveau_fence *fence, struct nouveau_fence **ref,
 {
    struct nouveau_fence_list *fence_list = &screen->fence;
 
-   simple_mtx_lock(&fence_list->lock);
+   if (*ref == fence)
+      return;
+
+   nouveau_screen_fence_lock(screen);
    _nouveau_fence_ref(fence, ref);
-   simple_mtx_unlock(&fence_list->lock);
+   nouveau_screen_fence_unlock(screen);
 }
 
 bool
 nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *debug)
 {
-   struct nouveau_fence_list *fence_list = &fence->screen->fence;
-   simple_mtx_lock(&fence_list->lock);
+   struct nouveau_screen *screen = fence->screen;
+   nouveau_screen_fence_lock(screen);
    bool res = _nouveau_fence_wait(fence, debug);
-   simple_mtx_unlock(&fence_list->lock);
+   nouveau_screen_fence_unlock(screen);
    return res;
 }
 
@@ -378,18 +450,20 @@ bool
 nouveau_fence_next_if_current(struct nouveau_context *nv, struct nouveau_fence *fence)
 {
    bool result = true;
-   simple_mtx_lock(&fence->screen->fence.lock);
+   struct nouveau_screen *screen = fence->screen;
+   nouveau_screen_fence_lock(screen);
    if (nv->fence == fence)
       result = _nouveau_fence_next(nv);
-   simple_mtx_unlock(&fence->screen->fence.lock);
+   nouveau_screen_fence_unlock(screen);
    return result;
 }
 
 bool
 nouveau_fence_signalled(struct nouveau_fence *fence)
 {
-   simple_mtx_lock(&fence->screen->fence.lock);
+   struct nouveau_screen *screen = fence->screen;
+   nouveau_screen_fence_lock(screen);
    bool ret = _nouveau_fence_signalled(fence);
-   simple_mtx_unlock(&fence->screen->fence.lock);
+   nouveau_screen_fence_unlock(screen);
    return ret;
 }

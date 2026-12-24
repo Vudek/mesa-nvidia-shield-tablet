@@ -20,8 +20,11 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "drm-uapi/drm_fourcc.h"
+
 #include "pipe/p_state.h"
 #include "pipe/p_defines.h"
+#include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
 
@@ -192,10 +195,14 @@ nv50_miptree_get_handle(struct pipe_screen *pscreen,
 
    stride = mt->level[0].pitch;
 
-   return nouveau_screen_bo_get_handle(pscreen,
-                                       mt->base.bo,
-                                       stride,
-                                       whandle);
+   if (!nouveau_screen_bo_get_handle(pscreen, mt->base.bo, stride, whandle))
+      return false;
+
+   /* Imported dma-buf planes may start at a non-zero offset inside the BO.
+    * Keep that offset visible when the resource is re-exported (EGL/GBM/Wayland).
+    */
+   whandle->offset = mt->base.address - mt->base.bo->offset;
+   return true;
 }
 
 static inline bool
@@ -402,6 +409,7 @@ nv50_miptree_from_handle(struct pipe_screen *pscreen,
                          struct winsys_handle *whandle)
 {
    struct nv50_miptree *mt;
+   uint32_t tile_mode;
    unsigned stride;
 
    /* only supports 2D, non-mipmapped textures for the moment */
@@ -422,19 +430,66 @@ nv50_miptree_from_handle(struct pipe_screen *pscreen,
       return NULL;
    }
    mt->base.domain = mt->base.bo->flags & NOUVEAU_BO_APER;
-   mt->base.address = mt->base.bo->offset;
+   /* Allow a dma-buf plane at a non-zero offset inside the imported BO
+    * (e.g. VDE I420 Y/U/V planes share one dma-buf). */
+   mt->base.address = mt->base.bo->offset + whandle->offset;
+
+   tile_mode = mt->base.bo->config.nv50.tile_mode;
+
+   /*
+    * nvc0 block-linear modifiers describe a real memory layout.  The imported
+    * GEM object does not necessarily carry that tiling in GEM_INFO, so keep
+    * the layout on the imported resource and in its BO config.  Lowered
+    * planar YUV imports are single-plane resources here.
+    */
+   if (whandle->modifier != DRM_FORMAT_MOD_LINEAR &&
+       whandle->modifier != DRM_FORMAT_MOD_INVALID &&
+       nouveau_screen(pscreen)->device->chipset >= 0xc0) {
+      uint64_t modifier = drm_fourcc_canonicalize_nvidia_format_mod(whandle->modifier);
+
+      if (util_format_get_num_planes(templ->format) > 1 ||
+          !pscreen->is_dmabuf_modifier_supported ||
+          !pscreen->is_dmabuf_modifier_supported(pscreen, whandle->modifier,
+                                                 templ->format, NULL)) {
+         debug_printf("%s: unsupported modifier 0x%llx for %s\n",
+                      __func__, (unsigned long long)whandle->modifier,
+                      util_format_name(templ->format));
+         goto err_bo;
+      }
+
+      if (!stride || (stride & 63)) {
+         debug_printf("%s: unaligned block-linear stride %u\n",
+                      __func__, stride);
+         goto err_bo;
+      }
+
+      if (whandle->offset & 255) {
+         debug_printf("%s: unaligned block-linear offset %u\n",
+                      __func__, whandle->offset);
+         goto err_bo;
+      }
+
+      tile_mode = (modifier & 0xf) << 4;
+      mt->base.bo->config.nvc0.memtype = (modifier >> 12) & 0xff;
+      mt->base.bo->config.nvc0.tile_mode = tile_mode;
+   }
 
    mt->base.base = *templ;
    pipe_reference_init(&mt->base.base.reference, 1);
    mt->base.base.screen = pscreen;
    mt->level[0].pitch = stride;
    mt->level[0].offset = 0;
-   mt->level[0].tile_mode = mt->base.bo->config.nv50.tile_mode;
+   mt->level[0].tile_mode = tile_mode;
 
    NOUVEAU_DRV_STAT(nouveau_screen(pscreen), tex_obj_current_count, 1);
 
    /* no need to adjust bo reference count */
    return &mt->base.base;
+
+err_bo:
+   nouveau_bo_ref(NULL, &mt->base.bo);
+   FREE(mt);
+   return NULL;
 }
 
 

@@ -919,7 +919,30 @@ validate_array_format(struct gl_context *ctx, const char *func,
        */
       ctx->Array.LegalTypesMask = get_legal_types_mask(ctx);
       ctx->Array.LegalTypesMaskAPI = ctx->API;
+      memset(ctx->Array.VertexAttribPointerCache, 0,
+             sizeof(ctx->Array.VertexAttribPointerCache));
    }
+
+   const uint8_t flags = (normalized ? 1 : 0) | (integer ? 2 : 0) |
+                         (doubles ? 4 : 0);
+   const unsigned cache_index =
+      ((unsigned)type * 33u ^ (unsigned)format * 17u ^
+       (unsigned)size * 7u ^ (unsigned)legalTypesMask) & 7u;
+   struct gl_format_validation_cache_entry *cache =
+      &ctx->Array.FormatValidationCache[cache_index];
+
+   if (cache->valid &&
+       cache->type == type && cache->format == format &&
+       cache->sizeMin == sizeMin && cache->sizeMax == sizeMax &&
+       cache->size == size && cache->legalTypesMask == legalTypesMask &&
+       cache->computedLegalTypesMask == ctx->Array.LegalTypesMask &&
+       cache->relativeOffset == relativeOffset && cache->api == ctx->API &&
+       cache->flags == flags)
+      return true;
+
+   const GLint orig_sizeMin = sizeMin;
+   const GLint orig_sizeMax = sizeMax;
+   const GLbitfield rawLegalTypesMask = legalTypesMask;
 
    legalTypesMask &= ctx->Array.LegalTypesMask;
 
@@ -1000,6 +1023,17 @@ validate_array_format(struct gl_context *ctx, const char *func,
       return false;
    }
 
+   cache->type = type;
+   cache->format = format;
+   cache->sizeMin = orig_sizeMin;
+   cache->sizeMax = orig_sizeMax;
+   cache->size = size;
+   cache->legalTypesMask = rawLegalTypesMask;
+   cache->computedLegalTypesMask = ctx->Array.LegalTypesMask;
+   cache->relativeOffset = relativeOffset;
+   cache->api = ctx->API;
+   cache->flags = flags;
+   cache->valid = true;
    return true;
 }
 
@@ -1124,6 +1158,58 @@ update_array(struct gl_context *ctx,
              GLboolean normalized, GLboolean integer, GLboolean doubles,
              const GLvoid *ptr)
 {
+   struct gl_array_attributes *array = &vao->VertexAttrib[attrib];
+   union gl_vertex_format_user new_format;
+   set_vertex_format_user(&new_format, size, type, format,
+                          normalized, integer, doubles);
+
+   if (likely(array->RelativeOffset == 0 &&
+              array->Format.User.All == new_format.All &&
+              array->BufferBindingIndex == attrib &&
+              array->Stride == stride)) {
+      assert(!vao->SharedAndImmutable);
+      struct gl_vertex_buffer_binding *binding = &vao->BufferBinding[attrib];
+      GLintptr offset = (GLintptr) ptr;
+      GLsizei effectiveStride = stride != 0 ?
+         stride : array->Format._ElementSize;
+
+      if (binding->BufferObj == obj &&
+          binding->Stride == effectiveStride &&
+          !(ctx->Const.VertexBufferOffsetIsInt32 && (int)offset < 0 && obj)) {
+         if (array->Ptr == ptr && binding->Offset == offset)
+            return;
+
+         const GLbitfield array_bit = VERT_BIT(attrib);
+
+         if (array->Ptr != ptr) {
+            array->Ptr = ptr;
+            if (vao->Enabled & array_bit) {
+               ST_SET_STATE(ctx->NewDriverState, ST_NEW_VERTEX_ARRAYS);
+               if (!ctx->Const.UseVAOFastPath)
+                  ctx->Array.NewVertexElements = true;
+            }
+            vao->NonDefaultStateMask |= array_bit;
+         }
+
+         if (binding->Offset != offset) {
+            binding->Offset = offset;
+            if (!obj) {
+               vao->VertexAttribBufferMask &= ~binding->_BoundArrays;
+            } else {
+               vao->VertexAttribBufferMask |= binding->_BoundArrays;
+               obj->UsageHistory |= USAGE_ARRAY_BUFFER;
+            }
+            if (vao->Enabled & binding->_BoundArrays) {
+               ST_SET_STATE(ctx->NewDriverState, ST_NEW_VERTEX_ARRAYS);
+               if (!ctx->Const.UseVAOFastPath)
+                  ctx->Array.NewVertexElements = true;
+            }
+            vao->NonDefaultStateMask |= BITFIELD_BIT(attrib);
+         }
+         return;
+      }
+   }
+
    _mesa_update_array_format(ctx, vao, attrib, size, type, format,
                              normalized, integer, doubles, 0);
 
@@ -1131,7 +1217,6 @@ update_array(struct gl_context *ctx,
    _mesa_vertex_attrib_binding(ctx, vao, attrib, attrib);
 
    /* The Stride and Ptr fields are not set by update_array_format() */
-   struct gl_array_attributes *array = &vao->VertexAttrib[attrib];
    if ((array->Stride != stride) || (array->Ptr != ptr)) {
       array->Stride = stride;
       array->Ptr = ptr;
@@ -1880,12 +1965,45 @@ _mesa_VertexAttribPointer(GLuint index, GLint size, GLenum type,
                                   INT_2_10_10_10_REV_BIT |
                                   UNSIGNED_INT_10F_11F_11F_REV_BIT);
 
+   const uint8_t cache_flags =
+      (normalized ? 1 : 0) | (ptr != NULL ? 2 : 0) |
+      (ctx->Array.ArrayBufferObj != NULL ? 4 : 0) |
+      (ctx->Array.VAO == ctx->Array.DefaultVAO ? 8 : 0);
+   if (likely(ctx->Array.LegalTypesMask != 0 &&
+              ctx->Array.LegalTypesMaskAPI == ctx->API)) {
+      struct gl_vertex_attrib_pointer_cache_entry *cache =
+         &ctx->Array.VertexAttribPointerCache[index & 7u];
+
+      if (cache->valid && cache->index == index &&
+          cache->size == size && cache->type == type &&
+          cache->format == format && cache->stride == stride &&
+          cache->flags == cache_flags) {
+         update_array(ctx, ctx->Array.VAO, ctx->Array.ArrayBufferObj,
+                      VERT_ATTRIB_GENERIC(index), format, BGRA_OR_4,
+                      size, type, stride, normalized, GL_FALSE, GL_FALSE, ptr);
+         return;
+      }
+   }
+
    if (!validate_array_and_format(ctx, "glVertexAttribPointer",
                                   ctx->Array.VAO, ctx->Array.ArrayBufferObj,
                                   VERT_ATTRIB_GENERIC(index), legalTypes,
                                   1, BGRA_OR_4, size, type, stride,
                                   normalized, GL_FALSE, GL_FALSE, format, ptr))
       return;
+
+   {
+      struct gl_vertex_attrib_pointer_cache_entry *cache =
+         &ctx->Array.VertexAttribPointerCache[index & 7u];
+
+      cache->index = index;
+      cache->size = size;
+      cache->stride = stride;
+      cache->type = type;
+      cache->format = format;
+      cache->flags = cache_flags;
+      cache->valid = true;
+   }
 
    update_array(ctx, ctx->Array.VAO, ctx->Array.ArrayBufferObj,
                 VERT_ATTRIB_GENERIC(index), format, BGRA_OR_4,

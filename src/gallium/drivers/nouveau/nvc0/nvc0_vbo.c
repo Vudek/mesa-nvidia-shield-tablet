@@ -321,6 +321,11 @@ nvc0_validate_vertex_buffers(struct nvc0_context *nvc0)
 {
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    const struct nvc0_vertex_stateobj *vertex = nvc0->vertex;
+   const bool tu102 = nvc0->screen->eng3d->oclass >= TU102_3D_CLASS;
+   struct nv04_resource *last_res = NULL;
+   struct nv04_resource *last_ref = NULL;
+   uint64_t last_address = 0;
+   unsigned last_limit = 0;
    uint32_t refd = 0;
    unsigned i;
 
@@ -351,32 +356,42 @@ nvc0_validate_vertex_buffers(struct nvc0_context *nvc0)
          continue;
       }
       res = nv04_resource(vb->buffer.resource);
+      if (res != last_res) {
+         last_res = res;
+         last_address = res->address;
+         last_limit = res->base.width0 - 1;
+      }
       offset = ve->pipe.src_offset + vb->buffer_offset;
-      limit = vb->buffer.resource->width0 - 1;
+      limit = last_limit;
+      const uint64_t start = last_address + offset;
+      const uint64_t limit_addr = last_address + limit;
 
       if (unlikely(ve->pipe.instance_divisor)) {
          BEGIN_NVC0(push, NVC0_3D(VERTEX_ARRAY_FETCH(i)), 4);
          PUSH_DATA (push, NVC0_3D_VERTEX_ARRAY_FETCH_ENABLE | vertex->strides[b]);
-         PUSH_DATAh(push, res->address + offset);
-         PUSH_DATA (push, res->address + offset);
+         PUSH_DATAh(push, start);
+         PUSH_DATA (push, start);
          PUSH_DATA (push, ve->pipe.instance_divisor);
       } else {
          BEGIN_NVC0(push, NVC0_3D(VERTEX_ARRAY_FETCH(i)), 3);
          PUSH_DATA (push, NVC0_3D_VERTEX_ARRAY_FETCH_ENABLE | vertex->strides[b]);
-         PUSH_DATAh(push, res->address + offset);
-         PUSH_DATA (push, res->address + offset);
+         PUSH_DATAh(push, start);
+         PUSH_DATA (push, start);
       }
 
-      if (nvc0->screen->eng3d->oclass < TU102_3D_CLASS)
+      if (!tu102)
          BEGIN_NVC0(push, NVC0_3D(VERTEX_ARRAY_LIMIT_HIGH(i)), 2);
       else
          BEGIN_NVC0(push, SUBC_3D(TU102_3D_VERTEX_ARRAY_LIMIT_HIGH(i)), 2);
-      PUSH_DATAh(push, res->address + limit);
-      PUSH_DATA (push, res->address + limit);
+      PUSH_DATAh(push, limit_addr);
+      PUSH_DATA (push, limit_addr);
 
       if (!(refd & (1 << b))) {
          refd |= 1 << b;
-         BCTX_REFN(nvc0->bufctx_3d, 3D_VTX, res, RD);
+         if (res != last_ref) {
+            last_ref = res;
+            BCTX_REFN(nvc0->bufctx_3d, 3D_VTX, res, RD);
+         }
       }
    }
    if (nvc0->vbo_user)
@@ -387,6 +402,13 @@ static void
 nvc0_validate_vertex_buffers_shared(struct nvc0_context *nvc0)
 {
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+   const bool tu102 = nvc0->screen->eng3d->oclass >= TU102_3D_CLASS;
+   const uint32_t limit_meth = tu102 ? TU102_3D_VERTEX_ARRAY_LIMIT_HIGH(0)
+                                     : NVC0_3D_VERTEX_ARRAY_LIMIT_HIGH(0);
+   struct nv04_resource *last_buf = NULL;
+   struct nv04_resource *last_ref = NULL;
+   uint64_t last_address = 0;
+   uint32_t last_limit = 0;
    unsigned b;
    const uint32_t mask = nvc0->vbo_user;
 
@@ -409,22 +431,29 @@ nvc0_validate_vertex_buffers_shared(struct nvc0_context *nvc0)
          continue;
       }
       buf = nv04_resource(vb->buffer.resource);
+      if (buf != last_buf) {
+         last_buf = buf;
+         last_address = buf->address;
+         last_limit = buf->base.width0 - 1;
+      }
       offset = vb->buffer_offset;
-      limit = buf->base.width0 - 1;
+      limit = last_limit;
+      const uint64_t start = last_address + offset;
+      const uint64_t limit_addr = last_address + limit;
 
       BEGIN_NVC0(push, NVC0_3D(VERTEX_ARRAY_FETCH(b)), 3);
       PUSH_DATA (push, NVC0_3D_VERTEX_ARRAY_FETCH_ENABLE | nvc0->vertex->strides[b]);
-      PUSH_DATAh(push, buf->address + offset);
-      PUSH_DATA (push, buf->address + offset);
+      PUSH_DATAh(push, start);
+      PUSH_DATA (push, start);
 
-      if (nvc0->screen->eng3d->oclass < TU102_3D_CLASS)
-         BEGIN_NVC0(push, NVC0_3D(VERTEX_ARRAY_LIMIT_HIGH(b)), 2);
-      else
-         BEGIN_NVC0(push, SUBC_3D(TU102_3D_VERTEX_ARRAY_LIMIT_HIGH(b)), 2);
-      PUSH_DATAh(push, buf->address + limit);
-      PUSH_DATA (push, buf->address + limit);
+      BEGIN_NVC0(push, SUBC_3D(limit_meth + (b << 3)), 2);
+      PUSH_DATAh(push, limit_addr);
+      PUSH_DATA (push, limit_addr);
 
-      BCTX_REFN(nvc0->bufctx_3d, 3D_VTX, buf, RD);
+      if (buf != last_ref) {
+         last_ref = buf;
+         BCTX_REFN(nvc0->bufctx_3d, 3D_VTX, buf, RD);
+      }
    }
    /* If there are more elements than buffers, we might not have unset
     * fetching on the later elements.
@@ -447,8 +476,6 @@ nvc0_vertex_arrays_validate(struct nvc0_context *nvc0)
    uint8_t vbo_mode;
    bool update_vertex;
 
-   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
-
    assert(vertex);
    if (unlikely(vertex->need_conversion) ||
        unlikely(nvc0->vertprog->vp.edgeflag < PIPE_MAX_ATTRIBS)) {
@@ -466,6 +493,9 @@ nvc0_vertex_arrays_validate(struct nvc0_context *nvc0)
 
    if (update_vertex) {
       const unsigned n = MAX2(vertex->num_elements, nvc0->state.num_vtxelts);
+
+      if (vbo_mode != nvc0->state.vbo_mode)
+         nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
 
       simple_mtx_assert_locked(&nvc0->screen->state_lock);
       nvc0->state.constant_vbos = const_vbos;
@@ -962,10 +992,8 @@ nvc0_draw_single_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
 
    nvc0->base.kick_notify = nvc0_draw_vbo_kick_notify;
 
-   for (s = 0; s < 5 && !nvc0->cb_dirty; ++s) {
-      if (nvc0->constbuf_coherent[s])
-         nvc0->cb_dirty = true;
-   }
+   if (nvc0->constbuf_coherent_stages & 0x1f)
+      nvc0->cb_dirty = true;
 
    if (nvc0->cb_dirty) {
       PUSH_SPACE(push, 1);
@@ -973,9 +1001,10 @@ nvc0_draw_single_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
       nvc0->cb_dirty = false;
    }
 
-   for (s = 0; s < 5; ++s) {
-      if (!nvc0->textures_coherent[s])
-         continue;
+   uint8_t coherent_stages = nvc0->textures_coherent_stages & 0x1f;
+   while (coherent_stages) {
+      s = __builtin_ctz(coherent_stages);
+      coherent_stages &= coherent_stages - 1;
 
       PUSH_SPACE(push, nvc0->num_textures[s] * 2);
 
@@ -1044,6 +1073,33 @@ nvc0_draw_single_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
    }
 }
 
+/* Whether this draw can safely defer its kick and share the current pushbuf
+ * with following draws.  User pointers/translate paths manipulate scratch
+ * buffer lifetimes per draw, and transform feedback/conditional queries use
+ * their own fence synchronization, so keep those on the legacy path. */
+static bool
+nvc0_draw_can_batch(struct nvc0_context *nvc0,
+                    const struct pipe_draw_info *info,
+                    const struct pipe_draw_indirect_info *indirect)
+{
+   if (!nvc0->draw_batch_limit)
+      return false;
+   if (indirect)
+      return false;
+   if (nvc0->vbo_user || info->has_user_indices)
+      return false;
+   if (!nvc0->vertex || nvc0->vertex->need_conversion)
+      return false;
+   if (!nvc0->vertprog || !nvc0->vertprog->translated ||
+       nvc0->vertprog->vp.edgeflag < PIPE_MAX_ATTRIBS)
+      return false;
+   if (nvc0->state.vbo_mode)
+      return false;
+   if (nvc0->num_tfbbufs || nvc0->cond_query)
+      return false;
+   return true;
+}
+
 /* Thin wrapper to avoid kicking every 3 ns during multidraw */
 
 void
@@ -1059,6 +1115,22 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    struct nvc0_screen *screen = nvc0->screen;
    unsigned vram_domain = NV_VRAM_DOMAIN(&screen->base);
    unsigned count_total = 0;
+   bool batchable = nvc0_draw_can_batch(nvc0, info, indirect);
+
+   if (nvc0->draw_batch_active && nvc0->draw_batch_fence &&
+       nvc0->base.fence != nvc0->draw_batch_fence) {
+      /* A mid-batch wait/kick advanced the context fence; resource fences
+       * from the first part must be refreshed before more draws reuse them. */
+      nvc0->state.flushed = true;
+      nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
+                        nvc0->base.screen);
+   }
+
+   if (nvc0->draw_batch_active &&
+       (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit))
+      nvc0_batch_flush(nvc0);
+
+   const bool batch_reuse = batchable && nvc0->draw_batch_active;
 
    /* The rest is copied straight from util_multi_draw
     *
@@ -1069,7 +1141,10 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    unsigned drawid = drawid_offset;
 
    /* dont wanna start trippin */
-   simple_mtx_lock(&nvc0->screen->state_lock);
+   const bool single_context =
+      p_atomic_read(&nvc0->screen->base.base.num_contexts) == 1;
+   if (!single_context)
+      simple_mtx_lock(&nvc0->screen->state_lock);
 
    /* NOTE: caller must ensure that (min_index + index_bias) is >= 0 */
    if (info->index_bounds_valid) {
@@ -1119,30 +1194,44 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 
    if (info->index_size && !info->has_user_indices) {
       struct nv04_resource *buf = nv04_resource(info->index.resource);
+      const uint64_t limit = buf->address + buf->base.width0 - 1;
+      const unsigned format = info->index_size >> 1;
+      const bool same_index = batch_reuse &&
+         nvc0->draw_batch_index_res == buf &&
+         nvc0->draw_batch_index_address == buf->address &&
+         nvc0->draw_batch_index_limit == limit &&
+         nvc0->draw_batch_index_format == format;
 
       assert(buf);
       assert(nouveau_resource_mapped_by_gpu(&buf->base));
 
-      PUSH_SPACE(push, 6);
-      if (nvc0->screen->eng3d->oclass < TU102_3D_CLASS) {
-         BEGIN_NVC0(push, NVC0_3D(INDEX_ARRAY_START_HIGH), 5);
-         PUSH_DATAh(push, buf->address);
-         PUSH_DATA (push, buf->address);
-         PUSH_DATAh(push, buf->address + buf->base.width0 - 1);
-         PUSH_DATA (push, buf->address + buf->base.width0 - 1);
-         PUSH_DATA (push, info->index_size >> 1);
-      } else {
-         BEGIN_NVC0(push, NVC0_3D(INDEX_ARRAY_START_HIGH), 2);
-         PUSH_DATAh(push, buf->address);
-         PUSH_DATA (push, buf->address);
-         BEGIN_NVC0(push, SUBC_3D(TU102_3D_INDEX_ARRAY_LIMIT_HIGH), 2);
-         PUSH_DATAh(push, buf->address + buf->base.width0 - 1);
-         PUSH_DATA (push, buf->address + buf->base.width0 - 1);
-         BEGIN_NVC0(push, NVC0_3D(INDEX_FORMAT), 1);
-         PUSH_DATA (push, info->index_size >> 1);
-      }
+      if (!same_index) {
+         PUSH_SPACE(push, 6);
+         if (nvc0->screen->eng3d->oclass < TU102_3D_CLASS) {
+            BEGIN_NVC0(push, NVC0_3D(INDEX_ARRAY_START_HIGH), 5);
+            PUSH_DATAh(push, buf->address);
+            PUSH_DATA (push, buf->address);
+            PUSH_DATAh(push, limit);
+            PUSH_DATA (push, limit);
+            PUSH_DATA (push, format);
+         } else {
+            BEGIN_NVC0(push, NVC0_3D(INDEX_ARRAY_START_HIGH), 2);
+            PUSH_DATAh(push, buf->address);
+            PUSH_DATA (push, buf->address);
+            BEGIN_NVC0(push, SUBC_3D(TU102_3D_INDEX_ARRAY_LIMIT_HIGH), 2);
+            PUSH_DATAh(push, limit);
+            PUSH_DATA (push, limit);
+            BEGIN_NVC0(push, NVC0_3D(INDEX_FORMAT), 1);
+            PUSH_DATA (push, format);
+         }
 
-      BCTX_REFN(nvc0->bufctx_3d, 3D_IDX, buf, RD);
+         BCTX_REFN(nvc0->bufctx_3d, 3D_IDX, buf, RD);
+         nvc0_resource_validate(nvc0, buf, NOUVEAU_BO_RD);
+         nvc0->draw_batch_index_res = buf;
+         nvc0->draw_batch_index_address = buf->address;
+         nvc0->draw_batch_index_limit = limit;
+         nvc0->draw_batch_index_format = format;
+      }
    }
 
    list_for_each_entry(struct nvc0_resident, resident, &nvc0->tex_head, list) {
@@ -1155,20 +1244,41 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                         resident->flags);
    }
 
-   BCTX_REFN_bo(nvc0->bufctx_3d, 3D_TEXT, vram_domain | NOUVEAU_BO_RD,
-                screen->text);
+   if (!(batch_reuse && nvc0->draw_batch_has_text)) {
+      BCTX_REFN_bo(nvc0->bufctx_3d, 3D_TEXT, vram_domain | NOUVEAU_BO_RD,
+                   screen->text);
+      nvc0->draw_batch_has_text = true;
+   }
 
    nvc0_state_validate_3d(nvc0, ~0);
 
+   bool drew = false;
    for (unsigned i = 0; i < num_draws; i++) {
-      if (indirect || (draws[i].count && info->instance_count))
+      if (indirect || (draws[i].count && info->instance_count)) {
          nvc0_draw_single_vbo(pipe, info, drawid, indirect, &draws[i]);
+         drew = true;
+      }
       if (info->increment_draw_id)
          drawid++;
    }
 
+   if (batchable && (drew || nvc0->draw_batch_active)) {
+      if (drew) {
+         if (!nvc0->draw_batch_active) {
+            nvc0->draw_batch_active = true;
+            nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
+                              nvc0->base.screen);
+         }
+         nvc0->draw_batch_count++;
+      }
+      if (!single_context)
+         simple_mtx_unlock(&nvc0->screen->state_lock);
+      return;
+   }
+
    PUSH_KICK(push);
-   simple_mtx_unlock(&nvc0->screen->state_lock);
+   if (!single_context)
+      simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0->base.kick_notify = nvc0_default_kick_notify;
 

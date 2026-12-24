@@ -318,10 +318,13 @@ nouveau_object_mclass(struct nouveau_object *obj, const struct nouveau_mclass *m
    return -ENODEV;
 }
 
+#define NOUVEAU_BO_HASH_BITS 8
+#define NOUVEAU_BO_HASH_SIZE (1u << NOUVEAU_BO_HASH_BITS)
+
 struct nouveau_device_priv {
    struct nouveau_device base;
    simple_mtx_t lock;
-   struct list_head bo_list;
+   struct list_head bo_hash[NOUVEAU_BO_HASH_SIZE];
    int gart_limit_percent;
    int vram_limit_percent;
 };
@@ -330,6 +333,12 @@ static inline struct nouveau_device_priv *
 nouveau_device(struct nouveau_device *dev)
 {
    return (struct nouveau_device_priv *)dev;
+}
+
+static inline unsigned
+nouveau_bo_hash(uint32_t handle)
+{
+   return (handle * 2654435761u) >> (32 - NOUVEAU_BO_HASH_BITS);
 }
 
 int
@@ -473,7 +482,8 @@ nouveau_device_new(struct nouveau_object *parent, struct nouveau_device **pdev)
    nvdev->base.gart_limit = (nvdev->base.gart_size * nvdev->gart_limit_percent) / 100;
 
    simple_mtx_init(&nvdev->lock, mtx_plain);
-   list_inithead(&nvdev->bo_list);
+   for (unsigned i = 0; i < NOUVEAU_BO_HASH_SIZE; i++)
+      list_inithead(&nvdev->bo_hash[i]);
 done:
    if (ret)
       nouveau_device_del(pdev);
@@ -562,6 +572,11 @@ struct nouveau_bo_priv {
    uint64_t map_handle;
    uint32_t name;
    uint32_t access;
+
+   /* Last client/pushbuf kref assignment for fast repeated references. */
+   struct nouveau_client *cached_client;
+   struct nouveau_pushbuf *cached_push;
+   struct drm_nouveau_gem_pushbuf_bo *cached_kref;
 };
 
 static inline struct nouveau_bo_priv *
@@ -611,7 +626,8 @@ nouveau_bo_make_global(struct nouveau_bo_priv *nvbo)
       struct nouveau_device_priv *nvdev = nouveau_device(nvbo->base.device);
       simple_mtx_lock(&nvdev->lock);
       if (!nvbo->head.next)
-         list_add(&nvbo->head, &nvdev->bo_list);
+         list_add(&nvbo->head,
+                  &nvdev->bo_hash[nouveau_bo_hash(nvbo->base.handle)]);
       simple_mtx_unlock(&nvdev->lock);
    }
 }
@@ -626,7 +642,8 @@ nouveau_bo_wrap_locked(struct nouveau_device *dev, uint32_t handle,
    struct nouveau_bo_priv *nvbo;
    int ret;
 
-   list_for_each_entry(struct nouveau_bo_priv, nvbo, &nvdev->bo_list, head) {
+   list_for_each_entry(struct nouveau_bo_priv, nvbo,
+                       &nvdev->bo_hash[nouveau_bo_hash(handle)], head) {
       if (nvbo->base.handle == handle) {
          if (p_atomic_inc_return(&nvbo->refcnt) == 1) {
             /*
@@ -660,7 +677,8 @@ nouveau_bo_wrap_locked(struct nouveau_device *dev, uint32_t handle,
       nvbo->base.device = dev;
       bo_info(&nvbo->base, &req);
       nvbo->name = name;
-      list_add(&nvbo->head, &nvdev->bo_list);
+      list_add(&nvbo->head,
+               &nvdev->bo_hash[nouveau_bo_hash(nvbo->base.handle)]);
       *pbo = &nvbo->base;
       return 0;
    }
@@ -798,11 +816,14 @@ nouveau_bo_name_ref(struct nouveau_device *dev, uint32_t name, struct nouveau_bo
    int ret;
 
    simple_mtx_lock(&nvdev->lock);
-   list_for_each_entry(struct nouveau_bo_priv, nvbo, &nvdev->bo_list, head) {
-      if (nvbo->name == name) {
-         ret = nouveau_bo_wrap_locked(dev, nvbo->base.handle, pbo, name);
-         simple_mtx_unlock(&nvdev->lock);
-         return ret;
+   for (unsigned i = 0; i < NOUVEAU_BO_HASH_SIZE; i++) {
+      list_for_each_entry(struct nouveau_bo_priv, nvbo,
+                          &nvdev->bo_hash[i], head) {
+         if (nvbo->name == name) {
+            ret = nouveau_bo_wrap_locked(dev, nvbo->base.handle, pbo, name);
+            simple_mtx_unlock(&nvdev->lock);
+            return ret;
+         }
       }
    }
 
@@ -903,6 +924,17 @@ cli_kref_set(struct nouveau_client *client, struct nouveau_bo *bo,
    }
    pcli->kref[bo->handle].kref = kref;
    pcli->kref[bo->handle].push = push;
+
+   struct nouveau_bo_priv *nvbo = nouveau_bo(bo);
+   if (kref) {
+      nvbo->cached_client = client;
+      nvbo->cached_push = push;
+      nvbo->cached_kref = kref;
+   } else {
+      nvbo->cached_client = NULL;
+      nvbo->cached_push = NULL;
+      nvbo->cached_kref = NULL;
+   }
    return 0;
 }
 
@@ -1055,6 +1087,28 @@ nouveau_bufctx_refn(struct nouveau_bufctx *bctx, int bin,
    return &pref->base;
 }
 
+struct nouveau_bufref *
+nouveau_bufctx_refn_unique(struct nouveau_bufctx *bctx, int bin,
+                           struct nouveau_bo *bo, uint32_t flags, bool *is_new)
+{
+   struct nouveau_bufctx_priv *pctx = nouveau_bufctx(bctx);
+   struct nouveau_bufbin_priv *pbin = &pctx->bins[bin];
+
+   for (struct nouveau_bufref_priv *pref = pbin->list; pref; pref = pref->next) {
+      if (pref->base.bo == bo && pref->base.packet == 0) {
+         pref->base.flags |= flags;
+         if (is_new)
+            *is_new = false;
+         return &pref->base;
+      }
+   }
+
+   struct nouveau_bufref *ref = nouveau_bufctx_refn(bctx, bin, bo, flags);
+   if (is_new)
+      *is_new = ref != NULL;
+   return ref;
+}
+
 struct nouveau_pushbuf_krec {
    struct nouveau_pushbuf_krec *next;
    struct drm_nouveau_gem_pushbuf_bo buffer[NOUVEAU_GEM_MAX_BUFFERS];
@@ -1080,6 +1134,7 @@ struct nouveau_pushbuf_priv {
    uint32_t *bgn;
    int bo_next;
    int bo_nr;
+   bool bo_kref_valid;
    struct nouveau_bo *bos[];
 };
 
@@ -1213,10 +1268,9 @@ pushbuf_submit(struct nouveau_pushbuf *push, struct nouveau_object *chan)
             bo->offset = info->offset;
          }
 
-         if (kref->write_domains)
+         if (kref->write_domains &&
+             !(nouveau_bo(bo)->access & NOUVEAU_BO_WR))
             nouveau_bo(bo)->access |= NOUVEAU_BO_WR;
-         if (kref->read_domains)
-            nouveau_bo(bo)->access |= NOUVEAU_BO_RD;
       }
 
       krec = krec->next;
@@ -1232,6 +1286,8 @@ pushbuf_flush(struct nouveau_pushbuf *push)
    struct nouveau_pushbuf_krec *krec = nvpb->krec;
    struct drm_nouveau_gem_pushbuf_bo *kref;
    int i;
+
+   nvpb->bo_kref_valid = false;
 
    int ret = pushbuf_submit(push, push->channel);
 
@@ -1333,6 +1389,7 @@ pushbuf_kref(struct nouveau_pushbuf *push, struct nouveau_bo *bo, uint32_t flags
    struct nouveau_device *dev = push->client->device;
    struct nouveau_pushbuf_priv *nvpb = nouveau_pushbuf(push);
    struct nouveau_pushbuf_krec *krec = nvpb->krec;
+   struct nouveau_bo_priv *nvbo = nouveau_bo(bo);
    struct nouveau_pushbuf *fpush;
    struct drm_nouveau_gem_pushbuf_bo *kref;
    uint32_t domains, domains_wr, domains_rd;
@@ -1346,19 +1403,31 @@ pushbuf_kref(struct nouveau_pushbuf *push, struct nouveau_bo *bo, uint32_t flags
    domains_wr = domains * !!(flags & NOUVEAU_BO_WR);
    domains_rd = domains * !!(flags & NOUVEAU_BO_RD);
 
-   /* if buffer is referenced on another pushbuf that is owned by the
-    * same client, we need to flush the other pushbuf first to ensure
-    * the correct ordering of commands
-    */
-   fpush = cli_push_get(push->client, bo);
-   if (fpush && fpush != push)
-      pushbuf_flush(fpush);
+   if (nvbo->cached_client == push->client &&
+       nvbo->cached_push == push && nvbo->cached_kref) {
+      fpush = NULL;
+      kref = nvbo->cached_kref;
+   } else {
+      /* if buffer is referenced on another pushbuf that is owned by the
+       * same client, we need to flush the other pushbuf first to ensure
+       * the correct ordering of commands
+       */
+      fpush = cli_push_get(push->client, bo);
+      if (fpush && fpush != push)
+         pushbuf_flush(fpush);
 
-   kref = cli_kref_get(push->client, bo);
+      kref = cli_kref_get(push->client, bo);
+   }
    if (kref) {
       /* possible conflict in memory types - flush and retry */
       if (!(kref->valid_domains & domains))
          return NULL;
+
+      /* Fast path for a repeated reference with the same domains and access. */
+      if (kref->valid_domains == domains &&
+          (kref->write_domains & domains_wr) == domains_wr &&
+          (kref->read_domains & domains_rd) == domains_rd)
+         return kref;
 
       /* VRAM|GART buffer turning into a VRAM buffer.  Make sure
        * it'll fit in VRAM and force a flush if not.
@@ -1597,6 +1666,16 @@ nouveau_pushbuf_new(struct nouveau_client *client, struct nouveau_object *chan, 
    }
    nvpb->type |= NOUVEAU_BO_MAP;
 
+   /* Command buffers are CPU-write/GPU-read uploads. On non-coherent
+    * GK20A, use write-combined CPU mappings instead of cleaning every
+    * page of the command ring on every push. Keep the type on nvpb so
+    * later ring growth uses the same mapping policy. This does not
+    * change imported buffers, CPU readback or fence allocations.
+    */
+   if (client->device->chipset == 0xea &&
+       (nvpb->type & NOUVEAU_BO_GART) && drm->version >= 0x01000202)
+      nvpb->type |= NOUVEAU_BO_COHERENT;
+
    for (nvpb->bo_nr = 0; nvpb->bo_nr < nr; nvpb->bo_nr++) {
       ret = nouveau_bo_new(client->device, nvpb->type, 0, size, NULL, &nvpb->bos[nvpb->bo_nr]);
       if (ret) {
@@ -1762,6 +1841,7 @@ nouveau_pushbuf_space(struct nouveau_pushbuf *push, uint32_t dwords, uint32_t re
       nouveau_pushbuf_data(push, NULL, 0, 0);
       nouveau_bo_ref(bo, &nvpb->bo);
       nouveau_bo_ref(NULL, &bo);
+      nvpb->bo_kref_valid = false;
 
       nvpb->bgn = nvpb->bo->map;
       nvpb->ptr = nvpb->bgn;
@@ -1770,7 +1850,9 @@ nouveau_pushbuf_space(struct nouveau_pushbuf *push, uint32_t dwords, uint32_t re
       push->end -= 2 + push->rsvd_kick; /* space for suffix */
    }
 
-   pushbuf_kref(push, nvpb->bo, push->flags);
+   if (flushed || !nvpb->bo_kref_valid) {
+      nvpb->bo_kref_valid = pushbuf_kref(push, nvpb->bo, push->flags) != NULL;
+   }
    return flushed ? pushbuf_validate(push, false) : 0;
 }
 

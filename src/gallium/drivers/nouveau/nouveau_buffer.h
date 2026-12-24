@@ -79,6 +79,12 @@ nouveau_buffer_transfer_flush_region(struct pipe_context *pipe,
                                      struct pipe_transfer *transfer,
                                      const struct pipe_box *box);
 
+void
+nouveau_buffer_subdata(struct pipe_context *pipe,
+                       struct pipe_resource *resource,
+                       unsigned usage, unsigned offset,
+                       unsigned size, const void *data);
+
 static inline void
 nouveau_resource_unmap(struct nv04_resource *res)
 {

@@ -21,6 +21,8 @@
  */
 
 #include "pipe/p_defines.h"
+#include "util/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_draw.h"
 #include "util/u_framebuffer.h"
 #include "util/u_upload_mgr.h"
@@ -43,6 +45,8 @@ nvc0_svm_migrate(struct pipe_context *pipe, unsigned num_ptrs,
    struct nouveau_screen *screen = &nvc0->screen->base;
    int fd = screen->drm->fd;
    unsigned i;
+
+   nvc0_batch_flush(nvc0);
 
    for (i = 0; i < num_ptrs; i++) {
       struct drm_nouveau_svm_bind args;
@@ -77,26 +81,121 @@ nvc0_svm_migrate(struct pipe_context *pipe, unsigned num_ptrs,
 
 
 static void
+nvc0_staging_trim(struct nvc0_context *nvc0)
+{
+   uint64_t now = os_time_get_nano();
+
+   if (nvc0->readback_staging.bo &&
+       now - nvc0->readback_staging.last_used_ns >= NVC0_STAGING_IDLE_NS) {
+      nvc0_screen_staging_release(nvc0->screen,
+                                  nvc0->readback_staging.size);
+      nouveau_bo_ref(NULL, &nvc0->readback_staging.bo);
+      nvc0->readback_staging.size = 0;
+      nvc0->readback_staging.last_used_ns = 0;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(nvc0->upload_staging); ++i) {
+      struct nvc0_staging_bo *slot = &nvc0->upload_staging[i];
+
+      if (!slot->bo ||
+          now - slot->last_used_ns < NVC0_STAGING_IDLE_NS ||
+          (slot->fence && !nouveau_fence_signalled(slot->fence)))
+         continue;
+
+      if (slot->fence)
+         nouveau_fence_ref(NULL, &slot->fence, nvc0->base.screen);
+      nvc0_screen_staging_release(nvc0->screen, slot->size);
+      nouveau_bo_ref(NULL, &slot->bo);
+      slot->size = 0;
+      slot->last_used_ns = 0;
+   }
+}
+
+static void nvc0_batch_finish(struct nvc0_context *, bool);
+
+static void
 nvc0_flush(struct pipe_context *pipe,
            struct pipe_fence_handle **fence,
            unsigned flags)
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
 
-   if (fence)
-      nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
-                        nvc0->base.screen);
+   if (nvc0->draw_batch_active) {
+      /* Combine the last batched draws with the requested fence: take the
+       * fence reference first, restore the default kick handler so it emits
+       * the fence into the batched pushbuf, then kick and clean up. */
+      if (fence)
+         nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
+                           nvc0->base.screen);
+      nvc0->base.kick_notify = nvc0_default_kick_notify;
+      nvc0_batch_finish(nvc0, true);
+   } else {
+      if (fence)
+         nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
+                           nvc0->base.screen);
+      PUSH_KICK(nvc0->base.pushbuf); /* fencing handled in kick_notify */
+   }
 
-   PUSH_KICK(nvc0->base.pushbuf); /* fencing handled in kick_notify */
-
+   nvc0_staging_trim(nvc0);
    nouveau_context_update_frame_stats(&nvc0->base);
+}
+
+/* Kick any deferred 3D draws and restore the per-draw state.  Used when an
+ * operation that cannot be folded into the current batch is about to run. */
+static void
+nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
+{
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+
+   if (!nvc0->draw_batch_active)
+      return;
+
+   bool fence_changed = nvc0->draw_batch_fence &&
+                        nvc0->base.fence != nvc0->draw_batch_fence;
+   if (nvc0->draw_batch_fence)
+      nouveau_fence_ref(NULL, &nvc0->draw_batch_fence, nvc0->base.screen);
+   if (fence_changed)
+      nvc0->state.flushed = true;
+
+   nvc0->draw_batch_active = false;
+   nvc0->draw_batch_count = 0;
+   nvc0->draw_batch_has_text = false;
+   nvc0->draw_batch_index_res = NULL;
+   nvc0->draw_batch_index_address = 0;
+   nvc0->draw_batch_index_limit = 0;
+   nvc0->draw_batch_index_format = 0;
+
+   if (default_notify)
+      nvc0->base.kick_notify = nvc0_default_kick_notify;
+   nouveau_pushbuf_bufctx(push, nvc0->bufctx_3d);
+   PUSH_KICK(push);
+   nvc0->base.kick_notify = nvc0_default_kick_notify;
+
+   nouveau_pushbuf_bufctx(push, NULL);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+}
+
+void
+nvc0_batch_flush(struct nvc0_context *nvc0)
+{
+   nvc0_batch_finish(nvc0, false);
+}
+
+static void
+nvc0_context_flush_batch(struct nouveau_context *nv)
+{
+   nvc0_batch_flush(nvc0_context(&nv->pipe));
 }
 
 static void
 nvc0_texture_barrier(struct pipe_context *pipe, unsigned flags)
 {
-   struct nouveau_pushbuf *push = nvc0_context(pipe)->base.pushbuf;
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
 
+   nvc0_batch_flush(nvc0);
    IMMED_NVC0(push, NVC0_3D(SERIALIZE), 0);
    IMMED_NVC0(push, NVC0_3D(TEX_CACHE_CTL), 0);
 }
@@ -110,6 +209,8 @@ nvc0_memory_barrier(struct pipe_context *pipe, unsigned flags)
 
    if (!(flags & ~PIPE_BARRIER_UPDATE))
       return;
+
+   nvc0_batch_flush(nvc0);
 
    if (flags & PIPE_BARRIER_MAPPED_BUFFER) {
       for (i = 0; i < nvc0->num_vtxbufs; ++i) {
@@ -241,6 +342,8 @@ nvc0_destroy(struct pipe_context *pipe)
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+   nvc0_batch_flush(nvc0);
+
    simple_mtx_lock(&nvc0->screen->state_lock);
    if (nvc0->screen->cur_ctx == nvc0) {
       nvc0->screen->cur_ctx = NULL;
@@ -260,6 +363,27 @@ nvc0_destroy(struct pipe_context *pipe)
 
    nvc0_context_unreference_resources(nvc0);
    nvc0_blitctx_destroy(nvc0);
+
+   if (nvc0->readback_staging.bo) {
+      nvc0_screen_staging_release(nvc0->screen,
+                                  nvc0->readback_staging.size);
+      nouveau_bo_ref(NULL, &nvc0->readback_staging.bo);
+      nvc0->readback_staging.size = 0;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(nvc0->upload_staging); ++i) {
+      if (nvc0->upload_staging[i].fence) {
+         nouveau_fence_wait(nvc0->upload_staging[i].fence,
+                            &nvc0->base.debug);
+         nouveau_fence_ref(NULL, &nvc0->upload_staging[i].fence,
+                           nvc0->base.screen);
+      }
+      if (nvc0->upload_staging[i].bo) {
+         nvc0_screen_staging_release(nvc0->screen,
+                                     nvc0->upload_staging[i].size);
+         nouveau_bo_ref(NULL, &nvc0->upload_staging[i].bo);
+         nvc0->upload_staging[i].size = 0;
+      }
+   }
 
    list_for_each_entry_safe(struct nvc0_resident, pos, &nvc0->tex_head, list) {
       list_del(&pos->list);
@@ -426,6 +550,14 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
       goto out_err;
    nvc0->base.kick_notify = nvc0_default_kick_notify;
    nvc0->base.pushbuf->rsvd_kick = 5;
+   nvc0->base.flush_batch = nvc0_context_flush_batch;
+
+   {
+      int64_t batch = debug_get_num_option("NOUVEAU_GALLIUM_DRAW_BATCH", 32);
+      if (batch <= 1)
+         batch = 0;
+      nvc0->draw_batch_limit = (uint32_t)MIN2(batch, 4096);
+   }
 
    ret = nouveau_bufctx_new(nvc0->base.client, 2, &nvc0->bufctx);
    if (!ret)

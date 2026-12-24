@@ -741,6 +741,15 @@ dri2_get_mapping_by_format(int format)
          return &dri2_format_table[i];
    }
 
+   /* GBM передаёт сюда pipe_format (см. gbm_format_to_pipe_format), а для
+    * YUV-форматов dri_format == __DRI_IMAGE_FORMAT_NONE, поэтому ищем ещё и
+    * по pipe_format: иначе NV12/P010 недоступны для gbm_bo_create().
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(dri2_format_table); i++) {
+      if ((int)dri2_format_table[i].pipe_format == format)
+         return &dri2_format_table[i];
+   }
+
    return NULL;
 }
 

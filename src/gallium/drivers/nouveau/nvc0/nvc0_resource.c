@@ -4,6 +4,7 @@
 #include "nvc0/nvc0_resource.h"
 #include "nouveau_context.h"
 #include "nouveau_screen.h"
+#include "util/format/u_format.h"
 
 
 static struct pipe_resource *
@@ -47,8 +48,7 @@ nvc0_query_dmabuf_modifiers(struct pipe_screen *screen,
                             int *count)
 {
    const int s = nouveau_screen(screen)->tegra_sector_layout ? 0 : 1;
-   const uint32_t uc_kind =
-      nvc0_choose_tiled_storage_type(screen, format, 0, false);
+   const uint32_t uc_kind = nvc0_buf_modifier_storage_type(screen, format);
    const uint32_t num_uc = uc_kind ? 6 : 0; /* max block height = 32 GOBs */
    const int num_supported = num_uc + 1; /* LINEAR is always supported */
    const uint32_t kind_gen = nvc0_get_kind_generation(screen);
@@ -87,8 +87,7 @@ nvc0_is_dmabuf_modifier_supported(struct pipe_screen *screen,
                                   bool *external_only)
 {
    const int s = nouveau_screen(screen)->tegra_sector_layout ? 0 : 1;
-   const uint32_t uc_kind =
-      nvc0_choose_tiled_storage_type(screen, format, 0, false);
+   const uint32_t uc_kind = nvc0_buf_modifier_storage_type(screen, format);
    const uint32_t num_uc = uc_kind ? 6 : 0; /* max block height = 32 GOBs */
    const uint32_t kind_gen = nvc0_get_kind_generation(screen);
    int i;
@@ -100,6 +99,7 @@ nvc0_is_dmabuf_modifier_supported(struct pipe_screen *screen,
       return true;
    }
 
+   modifier = drm_fourcc_canonicalize_nvidia_format_mod(modifier);
    for (i = 0; i < num_uc; i++) {
       if (DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, s, kind_gen, uc_kind, i) == modifier) {
          if (external_only)
@@ -157,7 +157,7 @@ nvc0_init_resource_functions(struct pipe_context *pcontext)
    pcontext->transfer_flush_region = nouveau_buffer_transfer_flush_region;
    pcontext->buffer_unmap = nouveau_buffer_transfer_unmap;
    pcontext->texture_unmap = nvc0_miptree_transfer_unmap;
-   pcontext->buffer_subdata = u_default_buffer_subdata;
+   pcontext->buffer_subdata = nouveau_buffer_subdata;
    pcontext->texture_subdata = u_default_texture_subdata;
    pcontext->invalidate_resource = nv50_invalidate_resource;
 }

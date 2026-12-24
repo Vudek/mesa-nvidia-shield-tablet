@@ -41,6 +41,50 @@
 
 #include "nv50/g80_texture.xml.h"
 
+/* GPU-private heaps have no cached CPU readback users. On non-coherent
+ * GK20A, the coherent BO interface selects write-combined CPU mappings,
+ * avoiding whole-heap cache maintenance at every command submission.
+ */
+static uint32_t
+nvc0_screen_heap_flags(struct nvc0_screen *screen)
+{
+   uint32_t flags = NV_VRAM_DOMAIN(&screen->base);
+
+   if (screen->base.device->chipset == 0xea &&
+       (flags & NOUVEAU_BO_GART) && screen->base.drm->version >= 0x01000202)
+      flags |= NOUVEAU_BO_COHERENT;
+
+   return flags;
+}
+
+bool
+nvc0_screen_staging_reserve(struct nvc0_screen *screen, uint32_t size)
+{
+   bool ok;
+
+   if (!size)
+      return false;
+
+   simple_mtx_lock(&screen->staging_lock);
+   ok = screen->staging_cache_bytes + size <= screen->staging_cache_limit;
+   if (ok)
+      screen->staging_cache_bytes += size;
+   simple_mtx_unlock(&screen->staging_lock);
+   return ok;
+}
+
+void
+nvc0_screen_staging_release(struct nvc0_screen *screen, uint32_t size)
+{
+   if (!size)
+      return;
+
+   simple_mtx_lock(&screen->staging_lock);
+   assert(screen->staging_cache_bytes >= size);
+   screen->staging_cache_bytes -= size;
+   simple_mtx_unlock(&screen->staging_lock);
+}
+
 static bool
 nvc0_screen_is_format_supported(struct pipe_screen *pscreen,
                                 enum pipe_format format,
@@ -463,6 +507,7 @@ nvc0_screen_destroy(struct pipe_screen *pscreen)
    nouveau_object_del(&screen->nvsw);
 
    nouveau_screen_fini(&screen->base);
+   simple_mtx_destroy(&screen->staging_lock);
    simple_mtx_destroy(&screen->state_lock);
 
    FREE(screen);
@@ -667,7 +712,7 @@ nvc0_screen_resize_tls_area(struct nvc0_screen *screen,
 
    size = align(size, 1 << 17);
 
-   ret = nouveau_bo_new(screen->base.device, NV_VRAM_DOMAIN(&screen->base), 1 << 17, size,
+   ret = nouveau_bo_new(screen->base.device, nvc0_screen_heap_flags(screen), 1 << 17, size,
                         NULL, &bo);
    if (ret)
       return ret;
@@ -690,7 +735,7 @@ nvc0_screen_resize_text_area(struct nvc0_screen *screen, struct nouveau_pushbuf 
    struct nouveau_bo *bo;
    int ret;
 
-   ret = nouveau_bo_new(screen->base.device, NV_VRAM_DOMAIN(&screen->base),
+   ret = nouveau_bo_new(screen->base.device, nvc0_screen_heap_flags(screen),
                         1 << 17, size, NULL, &bo);
    if (ret)
       return ret;
@@ -804,6 +849,8 @@ nvc0_screen_create(struct nouveau_device *dev)
    pscreen->destroy = nvc0_screen_destroy;
 
    simple_mtx_init(&screen->state_lock, mtx_plain);
+   simple_mtx_init(&screen->staging_lock, mtx_plain);
+   screen->staging_cache_limit = NVC0_STAGING_CACHE_BUDGET;
 
    ret = nouveau_screen_init(&screen->base, dev);
    if (ret)
@@ -1026,7 +1073,7 @@ nvc0_screen_create(struct nouveau_device *dev)
       FAIL_SCREEN_INIT("Error allocating TEXT area: %d\n", ret);
 
    /* 6 user uniform areas, 6 driver areas, and 1 for the runout */
-   ret = nouveau_bo_new(dev, NV_VRAM_DOMAIN(&screen->base), 1 << 12, 13 << 16, NULL,
+   ret = nouveau_bo_new(dev, nvc0_screen_heap_flags(screen), 1 << 12, 13 << 16, NULL,
                         &screen->uniform_bo);
    if (ret)
       FAIL_SCREEN_INIT("Error allocating uniform BO: %d\n", ret);
@@ -1081,7 +1128,7 @@ nvc0_screen_create(struct nouveau_device *dev)
    PUSH_DATA (push, 0xff << 24);
 
    if (screen->eng3d->oclass < GM107_3D_CLASS) {
-      ret = nouveau_bo_new(dev, NV_VRAM_DOMAIN(&screen->base), 1 << 17, 1 << 20, NULL,
+      ret = nouveau_bo_new(dev, nvc0_screen_heap_flags(screen), 1 << 17, 1 << 20, NULL,
                            &screen->poly_cache);
       if (ret)
          FAIL_SCREEN_INIT("Error allocating poly cache BO: %d\n", ret);
@@ -1092,7 +1139,7 @@ nvc0_screen_create(struct nouveau_device *dev)
       PUSH_DATA (push, 3);
    }
 
-   ret = nouveau_bo_new(dev, NV_VRAM_DOMAIN(&screen->base), 1 << 17, 1 << 17, NULL,
+   ret = nouveau_bo_new(dev, nvc0_screen_heap_flags(screen), 1 << 17, 1 << 17, NULL,
                         &screen->txc);
    if (ret)
       FAIL_SCREEN_INIT("Error allocating txc BO: %d\n", ret);

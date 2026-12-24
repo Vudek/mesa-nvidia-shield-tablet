@@ -408,6 +408,7 @@ create_shader(struct gl_context *ctx, GLenum type)
    sh = _mesa_new_shader(name, _mesa_shader_enum_to_shader_stage(type));
    sh->Type = type;
    _mesa_HashInsertLocked(&ctx->Shared->ShaderObjects, name, sh);
+   _mesa_shader_object_cache_invalidate(ctx->Shared, name);
    _mesa_HashUnlockMutex(&ctx->Shared->ShaderObjects);
 
    return name;
@@ -440,6 +441,7 @@ create_shader_program(struct gl_context *ctx)
    shProg = _mesa_new_shader_program(name);
 
    _mesa_HashInsertLocked(&ctx->Shared->ShaderObjects, name, shProg);
+   _mesa_shader_object_cache_invalidate(ctx->Shared, name);
 
    assert(shProg->RefCount == 1);
 
@@ -2232,6 +2234,29 @@ use_program(GLuint program, bool no_error)
          if (ctx->_Shader->Flags & GLSL_USE_PROG) {
             print_shader_info(shProg);
          }
+      }
+   }
+
+   /* Reusing an already-current program is common in draw loops.  Keep all
+    * validation and error checks above, and skip re-reference/subroutine work
+    * only when the program and all linked stages are already current and no
+    * subroutine remap table requires default reinitialization. */
+   if (shProg != NULL &&
+       ctx->_Shader == &ctx->Shader &&
+       ctx->Shader.ActiveProgram == shProg) {
+      bool same = true;
+      for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+         struct gl_program *p = shProg->_LinkedShaders[i]
+            ? shProg->_LinkedShaders[i]->Program : NULL;
+         if (ctx->Shader.CurrentProgram[i] != p ||
+             (p && p->sh.NumSubroutineUniformRemapTable != 0)) {
+            same = false;
+            break;
+         }
+      }
+      if (same) {
+         _mesa_update_vertex_processing_mode(ctx);
+         return;
       }
    }
 

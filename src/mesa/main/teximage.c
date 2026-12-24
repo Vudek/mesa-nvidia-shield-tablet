@@ -3126,6 +3126,7 @@ lookup_texture_ext_dsa(struct gl_context *ctx, GLenum target, GLuint texture,
 
          /* insert into hash table */
          _mesa_HashInsertLocked(&ctx->Shared->TexObjects, texObj->Name, texObj);
+         _mesa_texture_name_cache_invalidate(ctx->Shared, texObj->Name);
       }
       _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
 

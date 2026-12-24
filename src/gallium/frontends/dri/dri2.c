@@ -562,6 +562,32 @@ format_and_modifier_supported(struct pipe_screen *pscreen, enum pipe_format form
    return false;
 }
 
+static bool
+dri_yuv_modifier_supported(struct dri_screen *screen,
+                           const struct dri2_format_mapping *map,
+                           uint64_t modifier)
+{
+   struct pipe_screen *pscreen = screen->base.screen;
+
+   if (modifier == DRM_FORMAT_MOD_LINEAR ||
+       modifier == DRM_FORMAT_MOD_INVALID)
+      return true;
+
+   if (!pscreen->is_dmabuf_modifier_supported)
+      return false;
+
+   for (unsigned i = 0; i < map->nplanes; i++) {
+      enum pipe_format format = map->planes[i].dri_format;
+
+      if (format == PIPE_FORMAT_NONE ||
+          !pscreen->is_dmabuf_modifier_supported(pscreen, modifier,
+                                                 format, NULL))
+         return false;
+   }
+
+   return true;
+}
+
 static struct dri_image *
 dri_create_image_from_winsys(struct dri_screen *screen,
                               int width, int height, const struct dri2_format_mapping *map,
@@ -877,6 +903,19 @@ dri_create_image(struct dri_screen *screen,
                                     PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SAMPLER_VIEW_SUBOPTIMAL))
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
 
+   /* Некоторые YUV-форматы (NV12/P010) драйвер умеет только как набор
+    * плоскостей (R8/GR88), а не как одну текстуру. Импорт dma-buf это уже
+    * учитывает (dri2_from_dma_bufs), создание через GBM — нет. Повторяем
+    * ту же схему при аллокации: отдельный ресурс на плоскость.
+    */
+   bool use_lowered = false;
+   if (map->nplanes > 1 &&
+       util_format_is_yuv(map->pipe_format) &&
+       dri2_yuv_dma_buf_supported(screen, map)) {
+      use_lowered = true;
+      tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+   }
+
    if (!tex_usage)
       return NULL;
 
@@ -910,16 +949,68 @@ dri_create_image(struct dri_screen *screen,
    templ.depth0 = 1;
    templ.array_size = 1;
 
-   if (modifiers)
+   if (use_lowered) {
+      /* Keep modifiers that all lowered planes support.  In particular,
+       * canonical NVIDIA block-linear modifiers are valid for R8/R8G8 planes
+       * on nvc0 and must not be forced back to LINEAR.
+       */
+      const uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
+      uint64_t *yuv_mods = NULL;
+      unsigned yuv_count = 0;
+
+      if (modifiers && count > 0) {
+         yuv_mods = malloc(count * sizeof(*yuv_mods));
+         if (!yuv_mods) {
+            FREE(img);
+            return NULL;
+         }
+         for (unsigned i = 0; i < count; i++) {
+            if (dri_yuv_modifier_supported(screen, map, modifiers[i]))
+               yuv_mods[yuv_count++] = modifiers[i];
+         }
+         if (yuv_count == 0) {
+            free(yuv_mods);
+            yuv_mods = NULL;
+         }
+      }
+
+      for (int plane = map->nplanes - 1; plane >= 0; plane--) {
+         struct pipe_resource *tex;
+
+         templ.format = map->planes[plane].dri_format;
+         templ.width0 = DIV_ROUND_UP(width, 1 << map->planes[plane].width_shift);
+         templ.height0 = DIV_ROUND_UP(height, 1 << map->planes[plane].height_shift);
+         templ.next = img->texture;
+
+         if (yuv_mods)
+            tex = screen->base.screen
+                     ->resource_create_with_modifiers(screen->base.screen,
+                                                      &templ, yuv_mods, yuv_count);
+         else
+            tex = screen->base.screen
+                     ->resource_create_with_modifiers(screen->base.screen,
+                                                      &templ, &linear_mod, 1);
+         if (!tex) {
+            pipe_resource_reference(&img->texture, NULL);
+            free(yuv_mods);
+            FREE(img);
+            return NULL;
+         }
+         img->texture = tex;
+      }
+      free(yuv_mods);
+      templ.next = NULL;
+   } else if (modifiers) {
       img->texture =
          screen->base.screen
             ->resource_create_with_modifiers(screen->base.screen,
                                              &templ,
                                              modifiers,
                                              count);
-   else
+   } else {
       img->texture =
          screen->base.screen->resource_create(screen->base.screen, &templ);
+   }
    if (!img->texture) {
       FREE(img);
       return NULL;
@@ -978,10 +1069,21 @@ dri2_query_image_by_resource_handle(struct dri_image *image, int attrib, int *va
    struct pipe_screen *pscreen = image->texture->screen;
    struct winsys_handle whandle;
    struct pipe_resource *tex;
+   struct pipe_resource *res = image->texture;
    unsigned usage;
    memset(&whandle, 0, sizeof(whandle));
    whandle.plane = image->plane;
    int i;
+
+   /* Плоскости могут быть отдельными ресурсами в цепочке (нижний путь
+    * аллокации/импорта YUV). Тогда нужный ресурс выбирается по image->plane,
+    * а winsys-плоскость всегда 0.
+    */
+   if (res && res->next) {
+      for (unsigned p = image->plane; p > 0 && res->next; p--)
+         res = res->next;
+      whandle.plane = 0;
+   }
 
    switch (attrib) {
    case __DRI_IMAGE_ATTRIB_STRIDE:
@@ -1024,7 +1126,7 @@ dri2_query_image_by_resource_handle(struct dri_image *image, int attrib, int *va
    if (image->use & __DRI_IMAGE_USE_BACKBUFFER)
       usage |= PIPE_HANDLE_USAGE_EXPLICIT_FLUSH;
 
-   if (!pscreen->resource_get_handle(pscreen, NULL, image->texture,
+   if (!pscreen->resource_get_handle(pscreen, NULL, res,
                                      &whandle, usage))
       return false;
 

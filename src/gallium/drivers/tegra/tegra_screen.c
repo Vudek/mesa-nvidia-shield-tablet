@@ -46,10 +46,82 @@
 #include "tegra_resource.h"
 #include "tegra_screen.h"
 
+/* GEM PRIME imports deduplicate handles but do not reference-count them.
+ * Track wrapper ownership under one lock, including the import itself, so
+ * concurrent imports cannot race the final close of an existing handle.
+ */
+struct tegra_scanout_handle {
+   uint32_t handle;
+   unsigned references;
+   struct tegra_scanout_handle *next;
+};
+
+static int
+tegra_scanout_import_locked(struct tegra_screen *screen, int fd,
+                            uint32_t *handle)
+{
+   struct tegra_scanout_handle *pending = calloc(1, sizeof(*pending));
+   if (!pending)
+      return -ENOMEM;
+
+   int err = drmPrimeFDToHandle(screen->fd, fd, handle);
+   if (err < 0) {
+      err = -errno;
+      free(pending);
+      return err;
+   }
+   for (struct tegra_scanout_handle *entry = screen->scanout_handles;
+        entry; entry = entry->next) {
+      if (entry->handle == *handle) {
+         entry->references++;
+         free(pending);
+         return 0;
+      }
+   }
+   pending->handle = *handle;
+   pending->references = 1;
+   pending->next = screen->scanout_handles;
+   screen->scanout_handles = pending;
+   return 0;
+}
+
+static int
+tegra_scanout_import(struct tegra_screen *screen, int fd, uint32_t *handle)
+{
+   simple_mtx_lock(&screen->scanout_lock);
+   int err = tegra_scanout_import_locked(screen, fd, handle);
+   simple_mtx_unlock(&screen->scanout_lock);
+   return err;
+}
+
+static void
+tegra_scanout_release(struct tegra_screen *screen, uint32_t handle)
+{
+   if (!handle)
+      return;
+   simple_mtx_lock(&screen->scanout_lock);
+   struct tegra_scanout_handle **link = &screen->scanout_handles;
+   while (*link) {
+      struct tegra_scanout_handle *entry = *link;
+      if (entry->handle == handle) {
+         if (--entry->references == 0) {
+            drmCloseBufferHandle(screen->fd, handle);
+            *link = entry->next;
+            free(entry);
+         }
+         break;
+      }
+      link = &entry->next;
+   }
+   simple_mtx_unlock(&screen->scanout_lock);
+}
+
 static void tegra_screen_destroy(struct pipe_screen *pscreen)
 {
    struct tegra_screen *screen = to_tegra_screen(pscreen);
 
+   assert(screen->scanout_handles == NULL);
+   simple_mtx_destroy(&screen->scanout_lock);
    screen->gpu->destroy(screen->gpu);
    free(pscreen);
 }
@@ -153,11 +225,10 @@ static int tegra_screen_import_resource(struct tegra_screen *screen,
 
    resource->modifier = handle.modifier;
    resource->stride = handle.stride;
+   resource->offset = handle.offset;
    fd = handle.handle;
 
-   err = drmPrimeFDToHandle(screen->fd, fd, &resource->handle);
-   if (err < 0)
-      err = -errno;
+   err = tegra_scanout_import(screen, fd, &resource->handle);
 
    close(fd);
 
@@ -258,6 +329,26 @@ tegra_screen_resource_from_handle(struct pipe_screen *pscreen,
       return NULL;
    }
 
+   /*
+    * Scanout import wrappers need a handle in the Tegra DRM device, not only
+    * in the Nouveau render node.  Import an FD-backed scanout buffer early so
+    * resource_get_handle(WINSYS_HANDLE_TYPE_KMS) does not return a zero handle.
+    */
+   if ((template->bind & PIPE_BIND_SCANOUT) &&
+       handle->type == WINSYS_HANDLE_TYPE_FD) {
+      int err = tegra_scanout_import(screen, (int)handle->handle,
+                                     &resource->handle);
+
+      if (err < 0) {
+         screen->gpu->resource_destroy(screen->gpu, resource->gpu);
+         free(resource);
+         return NULL;
+      }
+      resource->modifier = handle->modifier;
+      resource->stride = handle->stride;
+      resource->offset = handle->offset;
+   }
+
    memcpy(&resource->base, resource->gpu, sizeof(*resource->gpu));
    pipe_reference_init(&resource->base.reference, 1);
    resource->base.screen = &screen->base;
@@ -283,6 +374,49 @@ tegra_screen_resource_from_user_memory(struct pipe_screen *pscreen,
 }
 
 static bool
+tegra_resource_get_kms_handle(struct tegra_screen *screen,
+                              struct tegra_context *context,
+                              struct tegra_resource *resource,
+                              struct winsys_handle *handle,
+                              unsigned usage)
+{
+   if (!resource->handle) {
+      struct winsys_handle fd_handle;
+
+      memset(&fd_handle, 0, sizeof(fd_handle));
+      fd_handle.type = WINSYS_HANDLE_TYPE_FD;
+      if (!screen->gpu->resource_get_handle(screen->gpu,
+                                            context ? context->gpu : NULL,
+                                            resource->gpu, &fd_handle, usage))
+         return false;
+
+      simple_mtx_lock(&screen->scanout_lock);
+      if (!resource->handle) {
+         uint32_t new_handle = 0;
+         int err = tegra_scanout_import_locked(screen, (int)fd_handle.handle,
+                                               &new_handle);
+         if (err < 0) {
+            simple_mtx_unlock(&screen->scanout_lock);
+            close(fd_handle.handle);
+            return false;
+         }
+         resource->handle = new_handle;
+         resource->modifier = fd_handle.modifier;
+         resource->stride = fd_handle.stride;
+         resource->offset = fd_handle.offset;
+      }
+      simple_mtx_unlock(&screen->scanout_lock);
+      close(fd_handle.handle);
+   }
+
+   handle->modifier = resource->modifier;
+   handle->handle = resource->handle;
+   handle->stride = resource->stride;
+   handle->offset = resource->offset;
+   return true;
+}
+
+static bool
 tegra_screen_resource_get_handle(struct pipe_screen *pscreen,
                                  struct pipe_context *pcontext,
                                  struct pipe_resource *presource,
@@ -292,25 +426,20 @@ tegra_screen_resource_get_handle(struct pipe_screen *pscreen,
    struct tegra_resource *resource = to_tegra_resource(presource);
    struct tegra_context *context = to_tegra_context(pcontext);
    struct tegra_screen *screen = to_tegra_screen(pscreen);
-   bool ret = true;
 
    /*
-    * Assume that KMS handles for scanout resources will only ever be used
-    * to pass buffers into Tegra DRM for display. In all other cases, return
-    * the Nouveau handle, assuming they will be used for sharing in DRI2/3.
+    * KMS handles must belong to the Tegra DRM device (screen->fd), including
+    * imported dma-bufs and resources allocated without PIPE_BIND_SCANOUT.
+    * Import lazily if the handle was not created together with the resource.
     */
    if (handle->type == WINSYS_HANDLE_TYPE_KMS &&
-       presource->bind & PIPE_BIND_SCANOUT) {
-      handle->modifier = resource->modifier;
-      handle->handle = resource->handle;
-      handle->stride = resource->stride;
-   } else {
-      ret = screen->gpu->resource_get_handle(screen->gpu,
-                                             context ? context->gpu : NULL,
-                                             resource->gpu, handle, usage);
-   }
+       presource->target != PIPE_BUFFER &&
+       tegra_resource_get_kms_handle(screen, context, resource, handle, usage))
+      return true;
 
-   return ret;
+   return screen->gpu->resource_get_handle(screen->gpu,
+                                           context ? context->gpu : NULL,
+                                           resource->gpu, handle, usage);
 }
 
 static void
@@ -318,6 +447,9 @@ tegra_screen_resource_destroy(struct pipe_screen *pscreen,
                               struct pipe_resource *presource)
 {
    struct tegra_resource *resource = to_tegra_resource(presource);
+
+   /* Release the Tegra import as well as the Nouveau resource. */
+   tegra_scanout_release(to_tegra_screen(pscreen), resource->handle);
 
    /* adjust private reference count */
    p_atomic_add(&resource->gpu->reference.count, -resource->refcount);
@@ -549,6 +681,8 @@ tegra_screen_create(int fd)
       return NULL;
    }
 
+   simple_mtx_init(&screen->scanout_lock, mtx_plain);
+
    screen->base.destroy = tegra_screen_destroy;
    screen->base.get_name = tegra_screen_get_name;
    screen->base.get_vendor = tegra_screen_get_vendor;
@@ -574,7 +708,8 @@ tegra_screen_create(int fd)
    screen->base.flush_frontbuffer = tegra_screen_flush_frontbuffer;
    screen->base.fence_reference = tegra_screen_fence_reference;
    screen->base.fence_finish = tegra_screen_fence_finish;
-   screen->base.fence_get_fd = tegra_screen_fence_get_fd;
+   if (screen->gpu->fence_get_fd)
+      screen->base.fence_get_fd = tegra_screen_fence_get_fd;
 
    screen->base.get_driver_query_info = tegra_screen_get_driver_query_info;
    screen->base.get_driver_query_group_info = tegra_screen_get_driver_query_group_info;

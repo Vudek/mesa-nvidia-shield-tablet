@@ -109,12 +109,6 @@ nouveau_screen_bo_from_handle(struct pipe_screen *pscreen,
    struct nouveau_bo *bo = NULL;
    int ret;
 
-   if (whandle->offset != 0) {
-      debug_printf("%s: attempt to import unsupported winsys offset %d\n",
-                   __func__, whandle->offset);
-      return NULL;
-   }
-
    if (whandle->type != WINSYS_HANDLE_TYPE_SHARED &&
        whandle->type != WINSYS_HANDLE_TYPE_FD) {
       debug_printf("%s: attempt to import unsupported handle type %d\n",
@@ -455,6 +449,16 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
    screen->mm_GART = nouveau_mm_create(dev,
                                        NOUVEAU_BO_GART | NOUVEAU_BO_MAP,
                                        &mm_config);
+   /* Keep the regular GART heap cached for CPU readback and staging. On
+    * non-coherent GK20A, streaming CPU-write buffers get a separate
+    * write-combined heap via the coherent BO interface.
+    */
+   if (dev->chipset == 0xea && screen->drm->version >= 0x01000202)
+      screen->mm_GART_WC = nouveau_mm_create(dev,
+                                             NOUVEAU_BO_GART |
+                                             NOUVEAU_BO_MAP |
+                                             NOUVEAU_BO_COHERENT,
+                                             &mm_config);
    screen->mm_VRAM = nouveau_mm_create(dev, NOUVEAU_BO_VRAM, &mm_config);
 
    return 0;
@@ -474,6 +478,8 @@ nouveau_screen_fini(struct nouveau_screen *screen)
    if (screen->has_svm)
       os_munmap(screen->svm_cutout, screen->svm_cutout_size);
 
+   nouveau_fence_list_drain(screen);
+   nouveau_mm_destroy(screen->mm_GART_WC);
    nouveau_mm_destroy(screen->mm_GART);
    nouveau_mm_destroy(screen->mm_VRAM);
 
@@ -519,5 +525,6 @@ nouveau_context_init(struct nouveau_context *context, struct nouveau_screen *scr
    if (ret)
       return ret;
 
+   p_atomic_inc(&screen->base.num_contexts);
    return 0;
 }

@@ -651,7 +651,7 @@ update_single_program_texture_state(struct gl_context *ctx,
 
    texObj = update_single_program_texture(ctx, prog, unit);
 
-   _mesa_reference_texobj(&ctx->Texture.Unit[unit]._Current, texObj);
+   _mesa_reference_texobj_ctx(ctx, &ctx->Texture.Unit[unit]._Current, texObj);
    BITSET_SET(enabled_texture_units, unit);
    ctx->Texture._MaxEnabledTexImageUnit =
       MAX2(ctx->Texture._MaxEnabledTexImageUnit, (int)unit);
@@ -765,7 +765,7 @@ update_ff_texture_state(struct gl_context *ctx,
             _mesa_test_texobj_completeness(ctx, texObj);
          }
          if (_mesa_is_texture_complete(ctx, texObj, sampler)) {
-            _mesa_reference_texobj(&texUnit->_Current, texObj);
+            _mesa_reference_texobj_ctx(ctx, &texUnit->_Current, texObj);
             complete = true;
             break;
          }
@@ -800,7 +800,7 @@ fix_missing_textures_for_atifs(struct gl_context *ctx,
       if (!ctx->Texture.Unit[unit]._Current) {
          struct gl_texture_object *texObj =
             _mesa_get_fallback_texture(ctx, target_index, false);
-         _mesa_reference_texobj(&ctx->Texture.Unit[unit]._Current, texObj);
+         _mesa_reference_texobj_ctx(ctx, &ctx->Texture.Unit[unit]._Current, texObj);
          BITSET_SET(enabled_texture_units, unit);
          ctx->Texture._MaxEnabledTexImageUnit =
             MAX2(ctx->Texture._MaxEnabledTexImageUnit, (int)unit);
@@ -863,10 +863,10 @@ _mesa_update_texture_state(struct gl_context *ctx)
    /* Now, clear out the _Current of any disabled texture units. */
    for (i = 0; i <= ctx->Texture._MaxEnabledTexImageUnit; i++) {
       if (!BITSET_TEST(enabled_texture_units, i))
-         _mesa_reference_texobj(&ctx->Texture.Unit[i]._Current, NULL);
+         _mesa_reference_texobj_ctx(ctx, &ctx->Texture.Unit[i]._Current, NULL);
    }
    for (i = ctx->Texture._MaxEnabledTexImageUnit + 1; i <= old_max_unit; i++) {
-      _mesa_reference_texobj(&ctx->Texture.Unit[i]._Current, NULL);
+      _mesa_reference_texobj_ctx(ctx, &ctx->Texture.Unit[i]._Current, NULL);
    }
 
    /* add fallback texture for SampleMapATI if there is nothing */
@@ -967,7 +967,7 @@ _mesa_init_texture(struct gl_context *ctx)
 
       /* initialize current texture object ptrs to the shared default objects */
       for (tex = 0; tex < NUM_TEXTURE_TARGETS; tex++) {
-         _mesa_reference_texobj(&texUnit->CurrentTex[tex],
+         _mesa_reference_texobj_ctx(ctx, &texUnit->CurrentTex[tex],
                                 ctx->Shared->DefaultTex[tex]);
       }
 
@@ -1037,10 +1037,10 @@ _mesa_free_texture_data(struct gl_context *ctx)
    /* unreference current textures */
    for (u = 0; u < ARRAY_SIZE(ctx->Texture.Unit); u++) {
       /* The _Current texture could account for another reference */
-      _mesa_reference_texobj(&ctx->Texture.Unit[u]._Current, NULL);
+      _mesa_reference_texobj_ctx(ctx, &ctx->Texture.Unit[u]._Current, NULL);
 
       for (tgt = 0; tgt < NUM_TEXTURE_TARGETS; tgt++) {
-         _mesa_reference_texobj(&ctx->Texture.Unit[u].CurrentTex[tgt], NULL);
+         _mesa_reference_texobj_ctx(ctx, &ctx->Texture.Unit[u].CurrentTex[tgt], NULL);
       }
    }
 
@@ -1070,7 +1070,7 @@ _mesa_update_default_objects_texture(struct gl_context *ctx)
    for (u = 0; u < ARRAY_SIZE(ctx->Texture.Unit); u++) {
       struct gl_texture_unit *texUnit = &ctx->Texture.Unit[u];
       for (tex = 0; tex < NUM_TEXTURE_TARGETS; tex++) {
-         _mesa_reference_texobj(&texUnit->CurrentTex[tex],
+         _mesa_reference_texobj_ctx(ctx, &texUnit->CurrentTex[tex],
                                 ctx->Shared->DefaultTex[tex]);
       }
    }

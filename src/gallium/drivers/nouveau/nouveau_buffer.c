@@ -46,6 +46,37 @@ nouveau_buffer_malloc(struct nv04_resource *buf)
 }
 
 static inline bool
+nouveau_buffer_use_wc_gart(struct nouveau_screen *screen,
+                           const struct nv04_resource *buf, unsigned domain)
+{
+   if (domain != NOUVEAU_BO_GART || !screen->mm_GART_WC)
+      return false;
+
+   /* Shared resources may be imported/exported or read back on the CPU;
+    * keep those on the regular cached GART heap.
+    */
+   if (buf->base.bind & PIPE_BIND_SHARED)
+      return false;
+
+   /* u_upload_mgr's internal 1 MiB stream uploader uses persistent coherent
+    * mappings. It is write-only CPU upload memory, so it belongs on the WC
+    * heap. Keep application persistent/coherent buffers cached unless they
+    * have this exact single-thread stream-uploader shape.
+    */
+   if (buf->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                          PIPE_RESOURCE_FLAG_MAP_COHERENT))
+      return buf->base.usage == PIPE_USAGE_STREAM &&
+             !!(buf->base.flags & PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE);
+
+   /* Streaming write-heavy buffers benefit from write-combined mappings.
+    * STAGING must stay cached for CPU readback. Default/immutable buffers
+    * remain on the regular heap as well.
+    */
+   return buf->base.usage == PIPE_USAGE_STREAM ||
+          buf->base.usage == PIPE_USAGE_DYNAMIC;
+}
+
+static inline bool
 nouveau_buffer_allocate(struct nouveau_screen *screen,
                         struct nv04_resource *buf, unsigned domain)
 {
@@ -59,8 +90,15 @@ nouveau_buffer_allocate(struct nouveau_screen *screen,
       NOUVEAU_DRV_STAT(screen, buf_obj_current_bytes_vid, buf->base.width0);
    } else
    if (domain == NOUVEAU_BO_GART) {
-      buf->mm = nouveau_mm_allocate(screen->mm_GART, size,
-                                    &buf->bo, &buf->offset);
+      struct nouveau_mman *mm = nouveau_buffer_use_wc_gart(screen, buf, domain) ?
+                                screen->mm_GART_WC : screen->mm_GART;
+
+      buf->mm = nouveau_mm_allocate(mm, size, &buf->bo, &buf->offset);
+      if (!buf->bo && mm != screen->mm_GART) {
+         /* Fall back to the regular cached heap if the WC heap fails. */
+         buf->mm = nouveau_mm_allocate(screen->mm_GART, size,
+                                       &buf->bo, &buf->offset);
+      }
       if (!buf->bo)
          return false;
       NOUVEAU_DRV_STAT(screen, buf_obj_current_bytes_sys, buf->base.width0);
@@ -78,24 +116,14 @@ nouveau_buffer_allocate(struct nouveau_screen *screen,
    return true;
 }
 
-static inline void
-release_allocation(struct nouveau_mm_allocation **mm,
-                   struct nouveau_fence *fence)
-{
-   nouveau_fence_work(fence, nouveau_mm_free_work, *mm);
-   (*mm) = NULL;
-}
-
 inline void
 nouveau_buffer_release_gpu_storage(struct nv04_resource *buf)
 {
    assert(!(buf->status & NOUVEAU_BUFFER_STATUS_USER_PTR));
 
-   nouveau_fence_work(buf->fence, nouveau_fence_unref_bo, buf->bo);
+   nouveau_mm_bo_free(buf->fence, buf->bo, buf->mm);
    buf->bo = NULL;
-
-   if (buf->mm)
-      release_allocation(&buf->mm, buf->fence);
+   buf->mm = NULL;
 
    if (buf->domain == NOUVEAU_BO_VRAM)
       NOUVEAU_DRV_STAT_RES(buf, buf_obj_current_bytes_vid, -(uint64_t)buf->base.width0);
@@ -145,18 +173,24 @@ nouveau_buffer_destroy(struct pipe_screen *pscreen,
    NOUVEAU_DRV_STAT(nouveau_screen(pscreen), buf_obj_current_count, -1);
 }
 
+enum nouveau_transfer_direction {
+   NOUVEAU_TRANSFER_UPLOAD,   /* CPU writes staging; GPU reads it */
+   NOUVEAU_TRANSFER_READBACK, /* GPU writes staging; CPU reads it */
+};
+
 /* Set up a staging area for the transfer. This is either done in "regular"
  * system memory if the driver supports push_data (nv50+) and the data is
  * small enough (and permit_pb == true), or in GART memory.
  */
 static uint8_t *
 nouveau_transfer_staging(struct nouveau_context *nv,
-                         struct nouveau_transfer *tx, bool permit_pb)
+                         struct nouveau_transfer *tx, bool permit_pb,
+                         enum nouveau_transfer_direction direction)
 {
    const unsigned adj = tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK;
    const unsigned size = align(tx->base.box.width, 4) + adj;
 
-   if (!nv->push_data)
+   if (!nv->push_data || direction != NOUVEAU_TRANSFER_UPLOAD)
       permit_pb = false;
 
    if ((size <= nv->screen->transfer_pushbuf_threshold) && permit_pb) {
@@ -164,11 +198,25 @@ nouveau_transfer_staging(struct nouveau_context *nv,
       if (tx->map)
          tx->map += adj;
    } else {
-      tx->mm =
-         nouveau_mm_allocate(nv->screen->mm_GART, size, &tx->bo, &tx->offset);
+      struct nouveau_mman *heap = nv->screen->mm_GART;
+
+      if (direction == NOUVEAU_TRANSFER_UPLOAD && nv->screen->mm_GART_WC)
+         heap = nv->screen->mm_GART_WC;
+
+      tx->mm = nouveau_mm_allocate(heap, size, &tx->bo, &tx->offset);
+      if (!tx->bo && heap == nv->screen->mm_GART_WC)
+         tx->mm = nouveau_mm_allocate(nv->screen->mm_GART, size,
+                                      &tx->bo, &tx->offset);
       if (tx->bo) {
          tx->offset += adj;
-         if (!BO_MAP(nv->screen, tx->bo, 0, NULL))
+         if (BO_MAP(nv->screen, tx->bo, 0, NULL)) {
+            if (tx->mm) {
+               nouveau_mm_free(tx->mm);
+               tx->mm = NULL;
+            }
+            nouveau_bo_ref(NULL, &tx->bo);
+            tx->offset = 0;
+         } else
             tx->map = (uint8_t *)tx->bo->map + tx->offset;
       }
    }
@@ -291,21 +339,23 @@ nouveau_buffer_transfer_init(struct nouveau_transfer *tx,
 
    tx->bo = NULL;
    tx->map = NULL;
+   tx->mm = NULL;
+   tx->offset = 0;
 }
 
 static inline void
 nouveau_buffer_transfer_del(struct nouveau_context *nv,
                             struct nouveau_transfer *tx)
 {
-   if (tx->map) {
-      if (likely(tx->bo)) {
-         nouveau_fence_work(nv->fence, nouveau_fence_unref_bo, tx->bo);
-         if (tx->mm)
-            release_allocation(&tx->mm, nv->fence);
-      } else {
-         align_free(tx->map -
-                    (tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK));
-      }
+   if (tx->bo) {
+      nouveau_mm_bo_free(nv->fence, tx->bo, tx->mm);
+      tx->bo = NULL;
+      tx->mm = NULL;
+      tx->map = NULL;
+   } else if (tx->map) {
+      align_free(tx->map -
+                 (tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK));
+      tx->map = NULL;
    }
 }
 
@@ -320,6 +370,8 @@ nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
    tx.base.box.width = buf->base.width0;
    tx.bo = NULL;
    tx.map = NULL;
+   tx.mm = NULL;
+   tx.offset = 0;
 
    if (!buf->data)
       if (!nouveau_buffer_malloc(buf))
@@ -328,7 +380,7 @@ nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
       return true;
    nv->stats.buf_cache_count++;
 
-   if (!nouveau_transfer_staging(nv, &tx, false))
+   if (!nouveau_transfer_staging(nv, &tx, false, NOUVEAU_TRANSFER_READBACK))
       return false;
 
    ret = nouveau_transfer_read(nv, &tx);
@@ -393,6 +445,26 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
    struct nouveau_context *nv = nouveau_context(pipe);
    struct nv04_resource *buf = nv04_resource(resource);
 
+   if (nv->flush_batch) {
+      /* Application streaming writes (glBufferSubData on STREAM/WC VBOs)
+       * are write-only and either discard the range or write never-valid
+       * bytes.  They can stay inside the open draw batch; everything else
+       * (readback, mixed maps, VRAM) must order against submitted work. */
+      const bool write_only_gart =
+         (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
+         buf->domain == NOUVEAU_BO_GART &&
+         !(buf->status & (NOUVEAU_BUFFER_STATUS_USER_PTR |
+                          NOUVEAU_BUFFER_STATUS_USER_MEMORY));
+      const bool discardish =
+         (usage & (PIPE_MAP_UNSYNCHRONIZED |
+                   PIPE_MAP_DISCARD_WHOLE_RESOURCE |
+                   PIPE_MAP_DISCARD_RANGE)) ||
+         !util_ranges_intersect(&buf->valid_buffer_range,
+                                box->x, box->x + box->width);
+      if (!(write_only_gart && discardish))
+         nv->flush_batch(nv);
+   }
+
    if (buf->status & NOUVEAU_BUFFER_STATUS_USER_PTR)
       return nouveau_user_ptr_transfer_map(pipe, resource, level, usage, box, ptransfer);
 
@@ -427,7 +499,10 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
           * back into VRAM on unmap. */
          if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE)
             buf->status &= NOUVEAU_BUFFER_STATUS_REALLOC_MASK;
-         nouveau_transfer_staging(nv, tx, true);
+         nouveau_transfer_staging(nv, tx, true,
+                                  (usage & PIPE_MAP_READ) ?
+                                  NOUVEAU_TRANSFER_READBACK :
+                                  NOUVEAU_TRANSFER_UPLOAD);
       } else {
          if (buf->status & NOUVEAU_BUFFER_STATUS_GPU_WRITING) {
             /* The GPU is currently writing to this buffer. Copy its current
@@ -438,13 +513,17 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
                align_free(buf->data);
                buf->data = NULL;
             }
-            nouveau_transfer_staging(nv, tx, false);
+            nouveau_transfer_staging(nv, tx, false,
+                                     NOUVEAU_TRANSFER_READBACK);
             nouveau_transfer_read(nv, tx);
          } else {
             /* The buffer is currently idle. Create a staging area for writes,
              * and make sure that the cached data is up-to-date. */
             if (usage & PIPE_MAP_WRITE)
-               nouveau_transfer_staging(nv, tx, true);
+               nouveau_transfer_staging(nv, tx, true,
+                                        (usage & PIPE_MAP_READ) ?
+                                        NOUVEAU_TRANSFER_READBACK :
+                                        NOUVEAU_TRANSFER_UPLOAD);
             if (!buf->data)
                nouveau_buffer_cache(nv, buf);
          }
@@ -497,7 +576,10 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
       if (usage & PIPE_MAP_DISCARD_RANGE) {
          /* The whole range is being discarded, so it doesn't matter what was
           * there before. No need to copy anything over. */
-         nouveau_transfer_staging(nv, tx, true);
+         nouveau_transfer_staging(nv, tx, true,
+                                  (usage & PIPE_MAP_READ) ?
+                                  NOUVEAU_TRANSFER_READBACK :
+                                  NOUVEAU_TRANSFER_UPLOAD);
          map = tx->map;
       } else
       if (nouveau_buffer_busy(buf, PIPE_MAP_READ)) {
@@ -508,7 +590,10 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
       } else {
          /* It is expected that the returned buffer be a representation of the
           * data in question, so we must copy it over from the buffer. */
-         nouveau_transfer_staging(nv, tx, true);
+         nouveau_transfer_staging(nv, tx, true,
+                                  (usage & PIPE_MAP_READ) ?
+                                  NOUVEAU_TRANSFER_READBACK :
+                                  NOUVEAU_TRANSFER_UPLOAD);
          if (tx->map)
             memcpy(tx->map, map, box->width);
          map = tx->map;
@@ -543,6 +628,40 @@ nouveau_buffer_transfer_flush_region(struct pipe_context *pipe,
  *
  * Also marks vbo dirty based on the buffer's binding
  */
+void
+nouveau_buffer_subdata(struct pipe_context *pipe,
+                       struct pipe_resource *resource,
+                       unsigned usage, unsigned offset,
+                       unsigned size, const void *data)
+{
+   struct nouveau_context *nv = nouveau_context(pipe);
+   struct nv04_resource *buf = nv04_resource(resource);
+   const bool write_only = !(usage & (PIPE_MAP_READ | PIPE_MAP_DIRECTLY));
+
+   if (likely(size && data && write_only &&
+              !(buf->status & (NOUVEAU_BUFFER_STATUS_USER_PTR |
+                               NOUVEAU_BUFFER_STATUS_USER_MEMORY)) &&
+              buf->domain == NOUVEAU_BO_GART && buf->mm && buf->bo &&
+              offset + size <= buf->base.width0)) {
+      const bool disjoint =
+         !util_ranges_intersect(&buf->valid_buffer_range, offset, offset + size);
+      if (disjoint || !nouveau_buffer_busy(buf, PIPE_MAP_WRITE)) {
+         if (unlikely(!buf->bo->map)) {
+            if (BO_MAP(nv->screen, buf->bo, 0, nv->client))
+               goto fallback;
+         }
+         memcpy((uint8_t *)buf->bo->map + buf->offset + offset, data, size);
+         util_range_add(&buf->base, &buf->valid_buffer_range, offset, offset + size);
+         if (buf->base.bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER))
+            nv->vbo_dirty = true;
+         return;
+      }
+   }
+
+fallback:
+   u_default_buffer_subdata(pipe, resource, usage, offset, size, data);
+}
+
 void
 nouveau_buffer_transfer_unmap(struct pipe_context *pipe,
                               struct pipe_transfer *transfer)
@@ -845,9 +964,7 @@ nouveau_buffer_migrate(struct nouveau_context *nv,
       nv->copy_data(nv, buf->bo, buf->offset, new_domain,
                     bo, offset, old_domain, buf->base.width0);
 
-      nouveau_fence_work(nv->fence, nouveau_fence_unref_bo, bo);
-      if (mm)
-         release_allocation(&mm, nv->fence);
+      nouveau_mm_bo_free(nv->fence, bo, mm);
    } else
    if (new_domain == NOUVEAU_BO_VRAM && old_domain == 0) {
       struct nouveau_transfer tx;
@@ -858,7 +975,9 @@ nouveau_buffer_migrate(struct nouveau_context *nv,
       tx.base.box.width = buf->base.width0;
       tx.bo = NULL;
       tx.map = NULL;
-      if (!nouveau_transfer_staging(nv, &tx, false))
+      tx.mm = NULL;
+      tx.offset = 0;
+      if (!nouveau_transfer_staging(nv, &tx, false, NOUVEAU_TRANSFER_UPLOAD))
          return false;
       nouveau_transfer_write(nv, &tx, 0, tx.base.box.width);
       nouveau_buffer_transfer_del(nv, &tx);
@@ -934,7 +1053,16 @@ static inline int
 nouveau_scratch_bo_alloc(struct nouveau_context *nv, struct nouveau_bo **pbo,
                          unsigned size)
 {
-   return nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART | NOUVEAU_BO_MAP,
+   uint32_t flags = NOUVEAU_BO_GART | NOUVEAU_BO_MAP;
+
+   /* Scratch BOs are CPU-write/GPU-read uploads. Avoid cleaning the entire
+    * rotating upload heap for each small vertex update on GK20A.
+    */
+   if (nv->screen->device->chipset == 0xea &&
+       nv->screen->drm->version >= 0x01000202)
+      flags |= NOUVEAU_BO_COHERENT;
+
+   return nouveau_bo_new(nv->screen->device, flags,
                          4096, size, NULL, pbo);
 }
 

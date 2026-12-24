@@ -57,6 +57,9 @@ _mesa_lookup_texture_err(struct gl_context *ctx, GLuint id, const char* func);
 extern struct gl_texture_object *
 _mesa_lookup_texture_locked(struct gl_context *ctx, GLuint id);
 
+extern void
+_mesa_texture_name_cache_invalidate(struct gl_shared_state *shared, GLuint name);
+
 extern struct gl_texture_object *
 _mesa_get_current_tex_object(struct gl_context *ctx, GLenum target);
 
@@ -93,13 +96,42 @@ _mesa_reference_texobj(struct gl_texture_object **ptr,
       _mesa_reference_texobj_(ptr, tex);
 }
 
+/* Non-atomic reference update for a share group with only one context.
+ * Shared contexts keep the existing atomic implementation. */
+static inline void
+_mesa_reference_texobj_ctx(struct gl_context *ctx,
+                           struct gl_texture_object **ptr,
+                           struct gl_texture_object *tex)
+{
+   assert(ptr);
+   if (*ptr == tex)
+      return;
+
+   if (likely(ctx->Shared->RefCount == 1)) {
+      if (*ptr) {
+         struct gl_texture_object *oldTex = *ptr;
+         assert(oldTex->RefCount > 0);
+         if (--oldTex->RefCount == 0)
+            _mesa_delete_texture_object(ctx, oldTex);
+      }
+      if (tex) {
+         assert(tex->RefCount > 0);
+         tex->RefCount++;
+      }
+      *ptr = tex;
+      return;
+   }
+
+   _mesa_reference_texobj_(ptr, tex);
+}
+
 /**
  * Lock a texture for updating.  See also _mesa_lock_context_textures().
  */
 static inline void
 _mesa_lock_texture(struct gl_context *ctx, struct gl_texture_object *texObj)
 {
-   if (!ctx->TexturesLocked)
+   if (!ctx->TexturesLocked && ctx->Shared->RefCount != 1)
       simple_mtx_lock(&ctx->Shared->TexMutex);
    ctx->Shared->TextureStateStamp++;
    (void) texObj;
@@ -109,7 +141,7 @@ static inline void
 _mesa_unlock_texture(struct gl_context *ctx, struct gl_texture_object *texObj)
 {
    (void) texObj;
-   if (!ctx->TexturesLocked)
+   if (!ctx->TexturesLocked && ctx->Shared->RefCount != 1)
       simple_mtx_unlock(&ctx->Shared->TexMutex);
 }
 
@@ -120,6 +152,18 @@ _mesa_is_texture_complete(const struct gl_context *ctx,
                           const struct gl_texture_object *texObj,
                           const struct gl_sampler_object *sampler)
 {
+   /* Common non-multisample, non-integer, non-mipmap-filtered case when the
+    * GLES2 NPOT restriction does not apply.  Check the target before loading
+    * the base image; only the two multisample targets can be multisampled.
+    */
+   if (likely(texObj->Target != GL_TEXTURE_2D_MULTISAMPLE &&
+              texObj->Target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY &&
+              !texObj->StencilSampling &&
+              !_mesa_is_mipmap_filter(sampler) &&
+              !texObj->_IsIntegerFormat &&
+              (!_mesa_is_gles2(ctx) || _mesa_has_OES_texture_npot(ctx))))
+      return texObj->_BaseComplete;
+
    struct gl_texture_image *img = _mesa_base_tex_image(texObj);
    bool isMultisample = img && img->NumSamples >= 2;
 

@@ -35,6 +35,7 @@ struct tegra_resource {
 
    uint64_t modifier;
    uint32_t stride;
+   uint32_t offset;
    uint32_t handle;
    size_t size;
 };

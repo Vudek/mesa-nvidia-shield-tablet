@@ -164,6 +164,12 @@ mm_slab_new(struct nouveau_mman *cache, struct mm_bucket *bucket, int chunk_orde
    return PIPE_OK;
 }
 
+bool
+nouveau_mm_can_pool(uint32_t size)
+{
+   return size && mm_get_order(size) <= MM_MAX_ORDER;
+}
+
 /* @return token to identify slab or NULL if we just allocated a new bo */
 struct nouveau_mm_allocation *
 nouveau_mm_allocate(struct nouveau_mman *cache,
@@ -174,13 +180,17 @@ nouveau_mm_allocate(struct nouveau_mman *cache,
    struct nouveau_mm_allocation *alloc;
    int ret;
 
+   *bo = NULL;
+   *offset = 0;
    bucket = mm_bucket_by_size(cache, size);
    if (!bucket) {
       ret = nouveau_bo_new(cache->dev, cache->domain, 0, size, &cache->config,
                            bo);
-      if (ret)
+      if (ret) {
          debug_printf("bo_new(%x, %x): %i\n",
                       size, cache->config.nv50.memtype, ret);
+         *bo = NULL;
+      }
 
       *offset = 0;
       return NULL;
@@ -195,7 +205,13 @@ nouveau_mm_allocate(struct nouveau_mman *cache,
       slab = list_entry(bucket->used.next, struct mm_slab, head);
    } else {
       if (list_is_empty(&bucket->free)) {
-         mm_slab_new(cache, bucket, MAX2(mm_get_order(size), MM_MIN_ORDER));
+         ret = mm_slab_new(cache, bucket,
+                           MAX2(mm_get_order(size), MM_MIN_ORDER));
+         if (ret != PIPE_OK) {
+            simple_mtx_unlock(&bucket->lock);
+            FREE(alloc);
+            return NULL;
+         }
       }
       slab = list_entry(bucket->free.next, struct mm_slab, head);
 
@@ -245,6 +261,66 @@ void
 nouveau_mm_free_work(void *data)
 {
    nouveau_mm_free(data);
+}
+
+struct nouveau_mm_bo_free_work {
+   struct nouveau_bo *bo;
+   struct nouveau_mm_allocation *mm;
+};
+
+static void
+nouveau_mm_bo_free_work(void *data)
+{
+   struct nouveau_mm_bo_free_work *work = data;
+
+   if (work->mm)
+      nouveau_mm_free(work->mm);
+   if (work->bo)
+      nouveau_bo_ref(NULL, &work->bo);
+   FREE(work);
+}
+
+bool
+nouveau_mm_bo_free(struct nouveau_fence *fence, struct nouveau_bo *bo,
+                   struct nouveau_mm_allocation *mm)
+{
+   struct nouveau_mm_bo_free_work *work;
+
+   if (!bo && !mm)
+      return true;
+
+   /* Most transfers are already complete when released; avoid allocating a
+    * work item and taking the fence list lock on this common path.
+    */
+   if (!fence || nouveau_fence_signalled(fence)) {
+      if (mm)
+         nouveau_mm_free(mm);
+      if (bo)
+         nouveau_bo_ref(NULL, &bo);
+      return true;
+   }
+
+   work = CALLOC_STRUCT(nouveau_mm_bo_free_work);
+   if (work) {
+      work->bo = bo;
+      work->mm = mm;
+      if (nouveau_fence_work(fence, nouveau_mm_bo_free_work, work))
+         return true;
+      FREE(work);
+   }
+
+   /* Extremely rare work-allocation failure: never free before GPU use ends. */
+   if (fence && !nouveau_fence_signalled(fence)) {
+      if (!nouveau_fence_wait(fence, NULL)) {
+         debug_printf("nouveau_mm_bo_free: fence wait failed, leaking BO/mm\n");
+         return false;
+      }
+   }
+   if (mm)
+      nouveau_mm_free(mm);
+   if (bo)
+      nouveau_bo_ref(NULL, &bo);
+   return true;
 }
 
 struct nouveau_mman *

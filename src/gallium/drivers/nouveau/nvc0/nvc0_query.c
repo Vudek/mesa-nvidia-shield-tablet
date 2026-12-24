@@ -70,8 +70,10 @@ static bool
 nvc0_get_query_result(struct pipe_context *pipe, struct pipe_query *pq,
                       bool wait, union pipe_query_result *result)
 {
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nvc0_query *q = nvc0_query(pq);
-   return q->funcs->get_query_result(nvc0_context(pipe), q, wait, result);
+   nvc0_batch_flush(nvc0);
+   return q->funcs->get_query_result(nvc0, q, wait, result);
 }
 
 static void
@@ -83,12 +85,14 @@ nvc0_get_query_result_resource(struct pipe_context *pipe,
                                struct pipe_resource *resource,
                                unsigned offset)
 {
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nvc0_query *q = nvc0_query(pq);
    if (!q->funcs->get_query_result_resource) {
       assert(!"Unexpected lack of get_query_result_resource");
       return;
    }
-   q->funcs->get_query_result_resource(nvc0_context(pipe), q, flags, result_type,
+   nvc0_batch_flush(nvc0);
+   q->funcs->get_query_result_resource(nvc0, q, flags, result_type,
                                        index, resource, offset);
 }
 
@@ -105,6 +109,8 @@ nvc0_render_condition(struct pipe_context *pipe,
    bool wait =
       mode != PIPE_RENDER_COND_NO_WAIT &&
       mode != PIPE_RENDER_COND_BY_REGION_NO_WAIT;
+
+   nvc0_batch_flush(nvc0);
 
    if (!pq) {
       cond = NVC0_3D_COND_MODE_ALWAYS;

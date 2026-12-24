@@ -182,6 +182,39 @@ nvc0_choose_tiled_storage_type(struct pipe_screen *pscreen,
    return tile_flags;
 }
 
+uint32_t
+nvc0_buf_modifier_storage_type(struct pipe_screen *pscreen,
+                               enum pipe_format format)
+{
+   uint32_t kind = nvc0_choose_tiled_storage_type(pscreen, format, 0, false);
+   unsigned planes, i;
+
+   if (kind)
+      return kind;
+   if (!util_format_is_yuv(format))
+      return 0;
+
+   planes = util_format_get_num_planes(format);
+   if (planes <= 1)
+      return 0;
+
+   kind = 0;
+   for (i = 0; i < planes; i++) {
+      enum pipe_format plane_format = util_format_get_plane_format(format, i);
+      uint32_t plane_kind;
+
+      if (plane_format == PIPE_FORMAT_NONE || plane_format == format)
+         return 0;
+      plane_kind = nvc0_choose_tiled_storage_type(pscreen, plane_format,
+                                                   0, false);
+      if (!plane_kind || (kind && kind != plane_kind))
+         return 0;
+      kind = plane_kind;
+   }
+
+   return kind;
+}
+
 static uint32_t
 nvc0_mt_choose_storage_type(struct pipe_screen *pscreen,
                             const struct nv50_miptree *mt,
@@ -422,10 +455,14 @@ nvc0_miptree_select_best_modifier(struct pipe_screen *pscreen,
           DRM_FORMAT_MOD_LINEAR);
 
    for (i = 0u; i < count; i++) {
+      uint64_t modifier = modifiers[i] == DRM_FORMAT_MOD_INVALID ?
+                          modifiers[i] :
+                          drm_fourcc_canonicalize_nvidia_format_mod(modifiers[i]);
+
       for (p = 0; p < ARRAY_SIZE(prio_supported_mods); p++) {
          if (prio_supported_mods[p] != DRM_FORMAT_MOD_INVALID) {
-            if (modifiers[i] == DRM_FORMAT_MOD_INVALID ||
-                prio_supported_mods[p] == modifiers[i]) {
+            if (modifier == DRM_FORMAT_MOD_INVALID ||
+                prio_supported_mods[p] == modifier) {
                if (top_mod_slot > p) top_mod_slot = p;
                break;
             }
@@ -534,6 +571,15 @@ nvc0_miptree_create(struct pipe_screen *pscreen,
       mt->base.domain = NV_VRAM_DOMAIN(nouveau_screen(pscreen));
 
    bo_flags = mt->base.domain | NOUVEAU_BO_NOSNOOP;
+
+   /* GK20A stores GPU images in system memory. Request the coherent BO
+    * interface so Nouveau uses write-combined CPU mappings on this
+    * non-coherent SoC, instead of cleaning every image page at each submit.
+    * Keep CPU readback staging allocations cached.
+    */
+   if (dev->chipset == 0xea && (bo_flags & NOUVEAU_BO_GART) &&
+       pt->usage != PIPE_USAGE_STAGING && drm->version >= 0x01000202)
+      bo_flags |= NOUVEAU_BO_COHERENT;
 
    if (mt->base.base.bind & (PIPE_BIND_CURSOR | PIPE_BIND_DISPLAY_TARGET))
       bo_flags |= NOUVEAU_BO_CONTIG;

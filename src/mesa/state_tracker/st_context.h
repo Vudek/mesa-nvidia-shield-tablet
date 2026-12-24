@@ -408,6 +408,9 @@ struct st_context
    } zombie_shaders;
 
    struct hash_table *hw_select_shaders;
+
+   /* Scratch vertex-buffer list filled synchronously during draw validation. */
+   struct pipe_vertex_buffer vbuffer_scratch[PIPE_MAX_ATTRIBS];
 };
 
 /**

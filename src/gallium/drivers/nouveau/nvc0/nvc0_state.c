@@ -456,13 +456,14 @@ nvc0_sampler_state_delete(struct pipe_context *pipe, void *hwcso)
    FREE(hwcso);
 }
 
-static inline void
+static inline bool
 nvc0_stage_sampler_states_bind(struct nvc0_context *nvc0,
                                unsigned s,
                                unsigned nr, void **hwcsos)
 {
    unsigned highest_found = 0;
    unsigned i;
+   bool changed = false;
 
    for (i = 0; i < nr; ++i) {
       struct nv50_tsc_entry *hwcso = hwcsos ? nv50_tsc_entry(hwcsos[i]) : NULL;
@@ -473,14 +474,20 @@ nvc0_stage_sampler_states_bind(struct nvc0_context *nvc0,
 
       if (hwcso == old)
          continue;
+      changed = true;
       nvc0->samplers_dirty[s] |= 1 << i;
 
       nvc0->samplers[s][i] = hwcso;
       if (old)
          nvc0_screen_tsc_unlock(nvc0->screen, old);
    }
-   if (nr >= nvc0->num_samplers[s])
-      nvc0->num_samplers[s] = highest_found + 1;
+   if (nr >= nvc0->num_samplers[s]) {
+      unsigned new_nr = highest_found + 1;
+      if (new_nr != nvc0->num_samplers[s])
+         changed = true;
+      nvc0->num_samplers[s] = new_nr;
+   }
+   return changed;
 }
 
 static void
@@ -489,9 +496,12 @@ nvc0_bind_sampler_states(struct pipe_context *pipe,
                          unsigned start, unsigned nr, void **samplers)
 {
    const unsigned s = nvc0_shader_stage(shader);
+   bool changed;
 
    assert(start == 0);
-   nvc0_stage_sampler_states_bind(nvc0_context(pipe), s, nr, samplers);
+   changed = nvc0_stage_sampler_states_bind(nvc0_context(pipe), s, nr, samplers);
+   if (!changed)
+      return;
 
    if (s == 5)
       nvc0_context(pipe)->dirty_cp |= NVC0_NEW_CP_SAMPLERS;
@@ -512,12 +522,13 @@ nvc0_sampler_view_destroy(struct pipe_context *pipe,
    FREE(nv50_tic_entry(view));
 }
 
-static inline void
+static inline bool
 nvc0_stage_set_sampler_views(struct nvc0_context *nvc0, int s,
                              unsigned nr,
                              struct pipe_sampler_view **views)
 {
    unsigned i;
+   bool changed = false;
 
    for (i = 0; i < nr; ++i) {
       struct pipe_sampler_view *view = views ? views[i] : NULL;
@@ -526,6 +537,7 @@ nvc0_stage_set_sampler_views(struct nvc0_context *nvc0, int s,
       if (view == nvc0->textures[s][i]) {
          continue;
       }
+      changed = true;
       nvc0->textures_dirty[s] |= 1 << i;
 
       if (view && view->texture) {
@@ -553,6 +565,7 @@ nvc0_stage_set_sampler_views(struct nvc0_context *nvc0, int s,
    for (i = nr; i < nvc0->num_textures[s]; ++i) {
       struct nv50_tic_entry *old = nv50_tic_entry(nvc0->textures[s][i]);
       if (old) {
+         changed = true;
          if (s == 5)
             nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_TEX(i));
          else
@@ -561,8 +574,16 @@ nvc0_stage_set_sampler_views(struct nvc0_context *nvc0, int s,
          pipe_sampler_view_reference(&nvc0->textures[s][i], NULL);
       }
    }
+   if (nr != nvc0->num_textures[s])
+      changed = true;
+
+   if (nvc0->textures_coherent[s])
+      nvc0->textures_coherent_stages |= 1 << s;
+   else
+      nvc0->textures_coherent_stages &= ~(1 << s);
 
    nvc0->num_textures[s] = nr;
+   return changed;
 }
 
 static void
@@ -572,9 +593,12 @@ nvc0_set_sampler_views(struct pipe_context *pipe, mesa_shader_stage shader,
                        struct pipe_sampler_view **views)
 {
    const unsigned s = nvc0_shader_stage(shader);
+   bool changed;
 
    assert(start == 0);
-   nvc0_stage_set_sampler_views(nvc0_context(pipe), s, nr, views);
+   changed = nvc0_stage_set_sampler_views(nvc0_context(pipe), s, nr, views);
+   if (!changed)
+      return;
 
    if (s == 5)
       nvc0_context(pipe)->dirty_cp |= NVC0_NEW_CP_TEXTURES;
@@ -626,6 +650,8 @@ nvc0_sp_state_delete(struct pipe_context *pipe, void *hwcso)
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nvc0_program *prog = (struct nvc0_program *)hwcso;
+
+   nvc0_batch_flush(nvc0);
 
    simple_mtx_lock(&nvc0->screen->state_lock);
    nvc0_program_destroy(nvc0_context(pipe), prog);
@@ -840,6 +866,10 @@ nvc0_set_constant_buffer(struct pipe_context *pipe,
       nvc0->constbuf_valid[s] &= ~(1 << i);
       nvc0->constbuf_coherent[s] &= ~(1 << i);
    }
+   if (nvc0->constbuf_coherent[s])
+      nvc0->constbuf_coherent_stages |= 1 << s;
+   else
+      nvc0->constbuf_coherent_stages &= ~(1 << s);
 }
 
 /* =============================================================================
@@ -1018,8 +1048,51 @@ nvc0_set_vertex_buffers(struct pipe_context *pipe,
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
     unsigned i;
+    const bool same_count = count == nvc0->num_vtxbufs;
+    bool resources_changed = !same_count;
+    bool offsets_changed = !same_count;
+    bool identical = same_count;
 
-    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
+    if (same_count) {
+       for (i = 0; i < count; ++i) {
+          const struct pipe_vertex_buffer *old = &nvc0->vtxbuf[i];
+          const struct pipe_vertex_buffer *new = &vb[i];
+
+          if (old->is_user_buffer != new->is_user_buffer ||
+              (new->is_user_buffer ? old->buffer.user != new->buffer.user
+                                   : old->buffer.resource != new->buffer.resource)) {
+             resources_changed = true;
+             identical = false;
+             break;
+          }
+          if (old->buffer_offset != new->buffer_offset) {
+             offsets_changed = true;
+             identical = false;
+          }
+       }
+    } else if (!vb) {
+       offsets_changed = false;
+    }
+
+    if (identical) {
+       /* The binding is unchanged. The upper layer may have dirtied arrays,
+        * but the driver has nothing to update. */
+       nvc0->dirty_3d |= NVC0_NEW_3D_ARRAYS;
+       return;
+    }
+
+    if (resources_changed)
+       nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
+    else if (same_count && offsets_changed) {
+       /* Streaming uploads commonly only move the attribute offsets while
+        * keeping the same VBOs. Reference counts and coherence flags cannot
+        * change in that case, so avoid the generic copy/mask pass. */
+       for (i = 0; i < count; ++i)
+          nvc0->vtxbuf[i].buffer_offset = vb[i].buffer_offset;
+       nvc0->dirty_3d |= NVC0_NEW_3D_ARRAYS;
+       return;
+    }
+
     nvc0->dirty_3d |= NVC0_NEW_3D_ARRAYS;
 
     unsigned last_count = nvc0->num_vtxbufs;
@@ -1062,6 +1135,9 @@ static void
 nvc0_vertex_state_bind(struct pipe_context *pipe, void *hwcso)
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
+
+    if (nvc0->vertex != hwcso)
+       nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
 
     nvc0->vertex = hwcso;
     nvc0->dirty_3d |= NVC0_NEW_3D_VERTEX;
@@ -1138,6 +1214,7 @@ nvc0_set_transform_feedback_targets(struct pipe_context *pipe,
    bool serialize = true;
 
    assert(num_targets <= 4);
+   nvc0_batch_flush(nvc0);
 
    for (i = 0; i < num_targets; ++i) {
       const bool changed = nvc0->tfbbuf[i] != targets[i];

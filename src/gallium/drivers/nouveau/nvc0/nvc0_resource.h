@@ -48,6 +48,12 @@ nvc0_choose_tiled_storage_type(struct pipe_screen *pscreen,
                                unsigned ms,
                                bool compressed);
 
+/* Storage type used for a dmabuf modifier.  Multi-plane YUV formats are
+ * imported as one resource per plane; check all lowered plane formats. */
+uint32_t
+nvc0_buf_modifier_storage_type(struct pipe_screen *pscreen,
+                               enum pipe_format format);
+
 struct pipe_resource *
 nvc0_miptree_create(struct pipe_screen *pscreen,
                     const struct pipe_resource *tmp,

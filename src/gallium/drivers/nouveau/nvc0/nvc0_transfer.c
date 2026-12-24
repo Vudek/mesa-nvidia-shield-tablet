@@ -1,14 +1,21 @@
 
 #include "util/format/u_format.h"
+#include "util/os_time.h"
 
 #include "nvc0/nvc0_context.h"
+#include "nouveau_mm.h"
+
+#define NVC0_STAGING_CACHE_MAX (16u << 20)
 
 struct nvc0_transfer {
    struct pipe_transfer base;
    struct nv50_m2mf_rect rect[2];
+   struct nouveau_mm_allocation *mm;
    uint32_t nblocksx;
    uint16_t nblocksy;
    uint16_t nlayers;
+   uint32_t stage_offset;
+   int upload_staging_slot;
 };
 
 static void
@@ -369,6 +376,98 @@ nvc0_mt_sync(struct nvc0_context *nvc0, struct nv50_miptree *mt, unsigned usage)
    return !mt->base.fence_wr || nouveau_fence_wait(mt->base.fence_wr, &nvc0->base.debug);
 }
 
+/* Return a referenced BO for a readback larger than the mm slab pool.
+ * The context keeps one idle BO and its CPU mapping across repeated
+ * transfers; nvc0_miptree_transfer_map() waits on it before returning.
+ */
+static struct nouveau_bo *
+nvc0_large_readback_bo(struct nvc0_context *nvc0, uint32_t size)
+{
+   struct nouveau_screen *screen = &nvc0->screen->base;
+   struct nouveau_bo *bo;
+
+   if (!nvc0->readback_staging.bo ||
+       nvc0->readback_staging.size < size) {
+      uint32_t old_size = nvc0->readback_staging.size;
+
+      if (nvc0->readback_staging.bo) {
+         nouveau_bo_ref(NULL, &nvc0->readback_staging.bo);
+         nvc0_screen_staging_release(nvc0->screen, old_size);
+         nvc0->readback_staging.size = 0;
+      }
+      if (!nvc0_screen_staging_reserve(nvc0->screen, size))
+         return NULL;
+      if (nouveau_bo_new(screen->device,
+                         NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0, size,
+                         NULL, &nvc0->readback_staging.bo)) {
+         nvc0_screen_staging_release(nvc0->screen, size);
+         return NULL;
+      }
+      if (BO_MAP(screen, nvc0->readback_staging.bo, 0,
+                 nvc0->base.client)) {
+         nouveau_bo_ref(NULL, &nvc0->readback_staging.bo);
+         nvc0_screen_staging_release(nvc0->screen, size);
+         return NULL;
+      }
+      nvc0->readback_staging.size = size;
+   }
+
+   nvc0->readback_staging.last_used_ns = os_time_get_nano();
+   bo = NULL;
+   nouveau_bo_ref(nvc0->readback_staging.bo, &bo);
+   return bo;
+}
+
+/* Return a referenced write-combined BO for an upload-only transfer larger
+ * than the mm slab pool. Two slots let CPU writes overlap the GPU M2MF read
+ * of the previous staging buffer; reuse waits on the slot's read fence.
+ */
+static struct nouveau_bo *
+nvc0_large_upload_bo(struct nvc0_context *nvc0, uint32_t size, int *slot_out)
+{
+   struct nouveau_screen *screen = &nvc0->screen->base;
+   unsigned idx = nvc0->upload_staging_next;
+   struct nvc0_staging_bo *slot = &nvc0->upload_staging[idx];
+   struct nouveau_bo *bo = NULL;
+
+   nvc0->upload_staging_next = (idx + 1) % ARRAY_SIZE(nvc0->upload_staging);
+
+   if (slot->fence) {
+      if (!nouveau_fence_wait(slot->fence, &nvc0->base.debug))
+         return NULL;
+      nouveau_fence_ref(NULL, &slot->fence, nvc0->base.screen);
+   }
+
+   if (!slot->bo || slot->size < size) {
+      uint32_t old_size = slot->size;
+
+      if (slot->bo) {
+         nouveau_bo_ref(NULL, &slot->bo);
+         nvc0_screen_staging_release(nvc0->screen, old_size);
+         slot->size = 0;
+      }
+      if (!nvc0_screen_staging_reserve(nvc0->screen, size))
+         return NULL;
+      if (nouveau_bo_new(screen->device,
+                         NOUVEAU_BO_GART | NOUVEAU_BO_MAP |
+                         NOUVEAU_BO_COHERENT, 0, size, NULL, &slot->bo)) {
+         nvc0_screen_staging_release(nvc0->screen, size);
+         return NULL;
+      }
+      if (BO_MAP(screen, slot->bo, 0, nvc0->base.client)) {
+         nouveau_bo_ref(NULL, &slot->bo);
+         nvc0_screen_staging_release(nvc0->screen, size);
+         return NULL;
+      }
+      slot->size = size;
+   }
+
+   slot->last_used_ns = os_time_get_nano();
+   nouveau_bo_ref(slot->bo, &bo);
+   *slot_out = idx;
+   return bo;
+}
+
 void *
 nvc0_miptree_transfer_map(struct pipe_context *pctx,
                           struct pipe_resource *res,
@@ -384,6 +483,8 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
    uint32_t size;
    int ret;
    unsigned flags = 0;
+
+   nvc0_batch_flush(nvc0);
 
    if (nvc0_mt_transfer_can_map_directly(mt)) {
       ret = !nvc0_mt_sync(nvc0, mt, usage);
@@ -407,6 +508,7 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
    tx->base.level = level;
    tx->base.usage = usage;
    tx->base.box = *box;
+   tx->upload_staging_slot = -1;
 
    if (util_format_is_plain(res->format)) {
       tx->nblocksx = box->width << mt->ms_x;
@@ -437,59 +539,127 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
 
    size = tx->base.layer_stride;
 
-   ret = nouveau_bo_new(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0,
-                        size * tx->nlayers, NULL, &tx->rect[1].bo);
-   if (ret) {
-      pipe_resource_reference(&tx->base.resource, NULL);
-      FREE(tx);
-      return NULL;
-   }
+   {
+      struct nouveau_screen *screen = &nvc0->screen->base;
+      const bool upload_only = (usage & PIPE_MAP_WRITE) &&
+                               !(usage & PIPE_MAP_READ);
+      const bool readback_only = (usage & PIPE_MAP_READ) &&
+                                 !(usage & PIPE_MAP_WRITE);
+      struct nouveau_mman *heap = screen->mm_GART;
+      struct nouveau_bo *bo = NULL;
+      struct nouveau_mm_allocation *mm = NULL;
+      uint64_t total = (uint64_t)size * tx->nlayers;
+      uint32_t offset = 0;
+      bool coherent = false;
 
-   tx->rect[1].cpp = tx->rect[0].cpp;
-   tx->rect[1].width = tx->nblocksx;
-   tx->rect[1].height = tx->nblocksy;
-   tx->rect[1].depth = 1;
-   tx->rect[1].pitch = tx->base.stride;
-   tx->rect[1].domain = NOUVEAU_BO_GART;
-
-   if (usage & PIPE_MAP_READ) {
-      unsigned base = tx->rect[0].base;
-      unsigned z = tx->rect[0].z;
-      unsigned i;
-      for (i = 0; i < tx->nlayers; ++i) {
-         nvc0->m2mf_copy_rect(nvc0, &tx->rect[1], &tx->rect[0],
-                              tx->nblocksx, tx->nblocksy);
-         if (mt->layout_3d)
-            tx->rect[0].z++;
-         else
-            tx->rect[0].base += mt->layer_stride;
-         tx->rect[1].base += size;
+      if (!total || total > UINT32_MAX) {
+         pipe_resource_reference(&tx->base.resource, NULL);
+         FREE(tx);
+         return NULL;
       }
-      tx->rect[0].z = z;
-      tx->rect[0].base = base;
-      tx->rect[1].base = 0;
-   }
 
-   if (tx->rect[1].bo->map) {
+      if (readback_only && total <= NVC0_STAGING_CACHE_MAX &&
+          !nouveau_mm_can_pool((uint32_t)total)) {
+         bo = nvc0_large_readback_bo(nvc0, (uint32_t)total);
+      }
+      if (!bo && upload_only && screen->mm_GART_WC &&
+          total <= NVC0_STAGING_CACHE_MAX &&
+          !nouveau_mm_can_pool((uint32_t)total)) {
+         bo = nvc0_large_upload_bo(nvc0, (uint32_t)total,
+                                   &tx->upload_staging_slot);
+         if (bo)
+            coherent = true;
+      }
+      if (!bo) {
+         tx->upload_staging_slot = -1;
+         if (upload_only && screen->mm_GART_WC)
+            heap = screen->mm_GART_WC;
+
+         mm = nouveau_mm_allocate(heap, (uint32_t)total, &bo, &offset);
+         if (bo && heap == screen->mm_GART_WC)
+            coherent = true;
+         if (!bo && heap == screen->mm_GART_WC)
+            mm = nouveau_mm_allocate(screen->mm_GART, (uint32_t)total,
+                                     &bo, &offset);
+
+         if (!bo) {
+            uint32_t bo_flags = NOUVEAU_BO_GART | NOUVEAU_BO_MAP;
+
+            if (upload_only && screen->mm_GART_WC) {
+               bo_flags |= NOUVEAU_BO_COHERENT;
+               coherent = true;
+            }
+            if (nouveau_bo_new(dev, bo_flags, 0, total, NULL, &bo)) {
+               pipe_resource_reference(&tx->base.resource, NULL);
+               FREE(tx);
+               return NULL;
+            }
+            mm = NULL;
+            offset = 0;
+         }
+      }
+
+      tx->mm = mm;
+      tx->stage_offset = offset;
+      tx->rect[1].bo = bo;
+      tx->rect[1].cpp = tx->rect[0].cpp;
+      tx->rect[1].width = tx->nblocksx;
+      tx->rect[1].height = tx->nblocksy;
+      tx->rect[1].depth = 1;
+      tx->rect[1].pitch = tx->base.stride;
+      tx->rect[1].domain = NOUVEAU_BO_GART;
+      tx->rect[1].base = offset;
+
+      if (BO_MAP(screen, bo, 0, nvc0->base.client)) {
+         if (mm)
+            nouveau_mm_free(mm);
+         nouveau_bo_ref(NULL, &bo);
+         tx->mm = NULL;
+         tx->rect[1].bo = NULL;
+         pipe_resource_reference(&tx->base.resource, NULL);
+         FREE(tx);
+         return NULL;
+      }
+
+      if (usage & PIPE_MAP_READ) {
+         unsigned base = tx->rect[0].base;
+         unsigned z = tx->rect[0].z;
+         unsigned i;
+         for (i = 0; i < tx->nlayers; ++i) {
+            nvc0->m2mf_copy_rect(nvc0, &tx->rect[1], &tx->rect[0],
+                                 tx->nblocksx, tx->nblocksy);
+            if (mt->layout_3d)
+               tx->rect[0].z++;
+            else
+               tx->rect[0].base += mt->layer_stride;
+            tx->rect[1].base += size;
+         }
+         tx->rect[0].z = z;
+         tx->rect[0].base = base;
+         tx->rect[1].base = tx->stage_offset;
+      }
+
+      if (usage & PIPE_MAP_READ)
+         flags = NOUVEAU_BO_RD;
+      if (usage & PIPE_MAP_WRITE)
+         flags |= NOUVEAU_BO_WR;
+
+      /* Fresh WC slices are coherent and cannot be reused until earlier GPU
+       * users are fenced; cached readback/mixed slices still need the wait. */
+      if (!(upload_only && coherent)) {
+         if (BO_WAIT(screen, bo, flags, nvc0->base.client)) {
+            nouveau_mm_bo_free(nvc0->base.fence, bo, mm);
+            tx->mm = NULL;
+            tx->rect[1].bo = NULL;
+            pipe_resource_reference(&tx->base.resource, NULL);
+            FREE(tx);
+            return NULL;
+         }
+      }
+
       *ptransfer = &tx->base;
-      return tx->rect[1].bo->map;
+      return (uint8_t *)bo->map + tx->stage_offset;
    }
-
-   if (usage & PIPE_MAP_READ)
-      flags = NOUVEAU_BO_RD;
-   if (usage & PIPE_MAP_WRITE)
-      flags |= NOUVEAU_BO_WR;
-
-   ret = BO_MAP(nvc0->base.screen, tx->rect[1].bo, flags, nvc0->base.client);
-   if (ret) {
-      pipe_resource_reference(&tx->base.resource, NULL);
-      nouveau_bo_ref(NULL, &tx->rect[1].bo);
-      FREE(tx);
-      return NULL;
-   }
-
-   *ptransfer = &tx->base;
-   return tx->rect[1].bo->map;
 }
 
 void
@@ -500,6 +670,8 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
    struct nvc0_transfer *tx = (struct nvc0_transfer *)transfer;
    struct nv50_miptree *mt = nv50_miptree(tx->base.resource);
    unsigned i;
+
+   nvc0_batch_flush(nvc0);
 
    if (tx->base.usage & PIPE_MAP_DIRECTLY) {
       pipe_resource_reference(&transfer->resource, NULL);
@@ -520,10 +692,21 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
       }
       NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_transfers_wr, 1);
 
-      /* Allow the copies above to finish executing before freeing the source */
-      nouveau_fence_work(nvc0->base.fence,
-                         nouveau_fence_unref_bo, tx->rect[1].bo);
+      if (tx->upload_staging_slot >= 0) {
+         struct nvc0_staging_bo *slot =
+            &nvc0->upload_staging[tx->upload_staging_slot];
+
+         /* Slot keeps its reference; fence the GPU read before reuse. */
+         nouveau_fence_ref(nvc0->base.fence, &slot->fence,
+                           nvc0->base.screen);
+         nouveau_bo_ref(NULL, &tx->rect[1].bo);
+      } else {
+         /* Allow the copies above to finish executing before freeing the source */
+         nouveau_mm_bo_free(nvc0->base.fence, tx->rect[1].bo, tx->mm);
+      }
    } else {
+      if (tx->mm)
+         nouveau_mm_free(tx->mm);
       nouveau_bo_ref(NULL, &tx->rect[1].bo);
    }
    if (tx->base.usage & PIPE_MAP_READ)

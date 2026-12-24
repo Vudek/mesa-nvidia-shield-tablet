@@ -39,6 +39,10 @@ struct nouveau_context {
                                       struct pipe_resource *,
                                       int ref);
 
+   /* Flush any userspace-batched command stream before an operation that
+    * needs GPU ordering/visibility or switches the active bufctx. */
+   void (*flush_batch)(struct nouveau_context *nv);
+
    struct {
       uint8_t *map;
       unsigned id;
@@ -106,6 +110,7 @@ nouveau_context_destroy(struct nouveau_context *ctx)
    nouveau_pushbuf_destroy(&ctx->pushbuf);
    nouveau_client_del(&ctx->client);
 
+   p_atomic_dec(&ctx->screen->base.num_contexts);
    FREE(ctx);
 }
 

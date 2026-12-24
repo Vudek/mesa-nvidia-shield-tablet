@@ -792,6 +792,8 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    struct nouveau_bo *desc_bo;
    int ret;
 
+   nvc0_batch_flush(nvc0);
+
    desc = nve4_compute_alloc_launch_desc(&nvc0->base, &desc_bo, &desc_gpuaddr);
    if (!desc) {
       ret = -1;

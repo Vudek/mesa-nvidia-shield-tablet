@@ -28,6 +28,11 @@
 
 #define NVC0_MAX_WINDOW_RECTANGLES 8
 
+/* Total large transfer staging cache budget per screen (shared by all
+ * contexts). One context can still use the full readback + two upload slots.
+ */
+#define NVC0_STAGING_CACHE_BUDGET (48u << 20)
+
 struct nvc0_context;
 
 struct nvc0_blitter;
@@ -70,6 +75,10 @@ struct nvc0_screen {
    struct nvc0_context *cur_ctx;
    struct nvc0_graph_state save_state;
    simple_mtx_t state_lock;
+
+   simple_mtx_t staging_lock;
+   uint64_t staging_cache_bytes;
+   uint64_t staging_cache_limit;
 
    int num_occlusion_queries_active;
 
@@ -153,6 +162,9 @@ int nve4_screen_compute_setup(struct nvc0_screen *, struct nouveau_pushbuf *);
 int nvc0_screen_compute_setup(struct nvc0_screen *, struct nouveau_pushbuf *);
 
 int nvc0_screen_resize_text_area(struct nvc0_screen *, struct nouveau_pushbuf *, uint64_t);
+
+bool nvc0_screen_staging_reserve(struct nvc0_screen *, uint32_t);
+void nvc0_screen_staging_release(struct nvc0_screen *, uint32_t);
 
 // 3D Only
 void nvc0_screen_bind_cb_3d(struct nvc0_screen *, struct nouveau_pushbuf *, bool *, int, int, int, uint64_t);

@@ -433,7 +433,6 @@ st_update_array_templ(struct st_context *st,
    st->draw_needs_minmax_index =
       (userbuf_arrays & ~nonzero_divisor_arrays) != 0;
 
-   struct pipe_vertex_buffer vbuffer_local[PIPE_MAX_ATTRIBS];
    struct pipe_vertex_buffer *vbuffer;
    unsigned num_vbuffers = 0, num_vbuffers_tc;
    struct cso_velems_state velements;
@@ -461,7 +460,7 @@ st_update_array_templ(struct st_context *st,
                                                      ALLOW_ZERO_STRIDE_ATTRIBS) :
          tc_add_set_vertex_buffers_call(st->pipe, num_vbuffers_tc);
    } else {
-      vbuffer = vbuffer_local;
+      vbuffer = st->vbuffer_scratch;
    }
 
    /* ST_NEW_VERTEX_ARRAYS */
@@ -482,6 +481,7 @@ st_update_array_templ(struct st_context *st,
       assert(!(inputs_read & ~enabled_arrays));
    }
 
+   assert(num_vbuffers <= PIPE_MAX_ATTRIBS);
    if (FILL_TC_SET_VB)
          assert(num_vbuffers == num_vbuffers_tc);
 

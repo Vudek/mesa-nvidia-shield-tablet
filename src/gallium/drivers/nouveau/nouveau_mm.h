@@ -2,6 +2,8 @@
 #define __NOUVEAU_MM_H__
 
 union nouveau_bo_config;
+struct nouveau_bo;
+struct nouveau_fence;
 struct nouveau_mman;
 
 /* Since a resource can be migrated, we need to decouple allocations from
@@ -23,10 +25,19 @@ extern struct nouveau_mm_allocation *
 nouveau_mm_allocate(struct nouveau_mman *, uint32_t size,
                     struct nouveau_bo **, uint32_t *offset);
 
+/* True when size fits an existing slab bucket (<= MM_MAX_SIZE). */
+extern bool
+nouveau_mm_can_pool(uint32_t size);
+
 extern void
 nouveau_mm_free(struct nouveau_mm_allocation *);
 
 extern void
 nouveau_mm_free_work(void *);
+
+/* Free an mm allocation and an optional BO reference after fence completes. */
+extern bool
+nouveau_mm_bo_free(struct nouveau_fence *fence, struct nouveau_bo *bo,
+                   struct nouveau_mm_allocation *mm);
 
 #endif // __NOUVEAU_MM_H__
