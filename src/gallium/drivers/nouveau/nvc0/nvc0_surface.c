@@ -757,12 +757,16 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    struct pipe_framebuffer_state *fb = &nvc0->framebuffer;
+   const bool batchable = nvc0->draw_batch_limit && !nvc0->cond_query;
    unsigned i, j, k;
    uint32_t mode = 0;
 
-   nvc0_batch_flush(nvc0);
-
    simple_mtx_lock(&nvc0->screen->state_lock);
+
+   /* Clears are ordered with the draws, and most render passes start with one,
+    * so keep them in the batch.
+    */
+   nvc0_batch_prepare(nvc0, batchable);
 
    /* don't need NEW_BLEND, COLOR_MASK doesn't affect CLEAR_BUFFERS */
    if (!nvc0_state_validate_3d(nvc0, NVC0_NEW_3D_FRAMEBUFFER))
@@ -847,7 +851,10 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
    }
 
 out:
-   PUSH_KICK(push);
+   if (batchable)
+      nvc0_batch_add(nvc0);
+   else
+      PUSH_KICK(push);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 

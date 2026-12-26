@@ -1120,23 +1120,7 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    /* dont wanna start trippin */
    simple_mtx_lock(&nvc0->screen->state_lock);
 
-   if (nvc0->draw_batch_active && nvc0->draw_batch_fence &&
-       nvc0->base.fence != nvc0->draw_batch_fence) {
-      /* A mid-batch wait/kick advanced the context fence; resource fences
-       * from the first part must be refreshed before more draws reuse them. */
-      nvc0->state.flushed = true;
-      nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
-                        nvc0->base.screen);
-   }
-
-   if (nvc0->draw_batch_active &&
-       (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit ||
-        nouveau_fence_full(nvc0->base.fence)))
-      nvc0_batch_flush_locked(nvc0);
-   else if (nouveau_fence_full(nvc0->base.fence))
-      PUSH_KICK(push); /* so that the memory can be freed */
-
-   const bool batch_reuse = batchable && nvc0->draw_batch_active;
+   const bool batch_reuse = nvc0_batch_prepare(nvc0, batchable);
 
    /* The rest is copied straight from util_multi_draw
     *
@@ -1263,14 +1247,8 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    }
 
    if (batchable && (drew || nvc0->draw_batch_active)) {
-      if (drew) {
-         if (!nvc0->draw_batch_active) {
-            nvc0->draw_batch_active = true;
-            nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
-                              nvc0->base.screen);
-         }
-         nvc0->draw_batch_count++;
-      }
+      if (drew)
+         nvc0_batch_add(nvc0);
       simple_mtx_unlock(&nvc0->screen->state_lock);
       return;
    }

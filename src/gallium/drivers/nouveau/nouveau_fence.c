@@ -402,7 +402,7 @@ nouveau_fence_work(struct nouveau_fence *fence,
    simple_mtx_lock(&screen->fence.lock);
    list_add(&work->list, &fence->work);
    /* If the context has a batch, its pushbuf can only be submitted with
-    * batch_lock. nvc0_draw_vbo() and nouveau_transfer_write() do this. */
+    * batch_lock. nvc0_batch_prepare() and nouveau_transfer_write() do this. */
    if (++fence->work_count > NOUVEAU_FENCE_WORK_MAX &&
        (fence->state >= NOUVEAU_FENCE_STATE_FLUSHED ||
         !fence->context->batch_lock))
