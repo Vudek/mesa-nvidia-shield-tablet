@@ -208,6 +208,13 @@ nvc0_validate_fb(struct nvc0_context *nvc0)
          cbuf_is_linear = true;
       }
 
+      /* The ROPs only compress render targets that have it enabled */
+      if (nvc0->screen->base.device->chipset == 0xea) {
+         const uint32_t kind = nouveau_bo_memtype(bo);
+         IMMED_NVC0(push, NVC0_3D(RT_COMP_ENABLE(i)),
+                    kind >= 0xd8 && kind <= 0xe5);
+      }
+
       if (res->status & NOUVEAU_BUFFER_STATUS_GPU_READING)
          serialize = true;
       res->status |=  NOUVEAU_BUFFER_STATUS_GPU_WRITING;
