@@ -6,6 +6,7 @@
 #include "translate/translate.h"
 
 #include "nvc0/nvc0_context.h"
+#include "nvc0/nvc0_query.h"
 #include "nvc0/nvc0_resource.h"
 
 #include "nvc0/nvc0_3d.xml.h"
@@ -604,10 +605,12 @@ nvc0_push_vbo(struct nvc0_context *nvc0, const struct pipe_draw_info *info,
       index_size = info->index_size;
    } else {
       if (unlikely(indirect && indirect->count_from_stream_output)) {
-         struct pipe_context *pipe = &nvc0->base.pipe;
          struct nvc0_so_target *targ;
+         struct nvc0_query *q;
          targ = nvc0_so_target(indirect->count_from_stream_output);
-         pipe->get_query_result(pipe, targ->pq, true, (void *)&vert_count);
+         q = nvc0_query(targ->pq);
+         /* These draws aren't batched, and state_lock is already held */
+         q->funcs->get_query_result(nvc0, q, true, (void *)&vert_count);
          vert_count /= targ->stride;
       }
       ctx.idxbuf = NULL; /* shut up warnings */
