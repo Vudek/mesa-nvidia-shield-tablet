@@ -1095,39 +1095,23 @@ nvc0_set_vertex_buffers(struct pipe_context *pipe,
 
     nvc0->dirty_3d |= NVC0_NEW_3D_ARRAYS;
 
-    unsigned last_count = nvc0->num_vtxbufs;
     util_set_vertex_buffers_count(nvc0->vtxbuf, &nvc0->num_vtxbufs, vb,
                                   count);
 
-    unsigned clear_mask =
-       last_count > count ? BITFIELD_RANGE(count, last_count - count) : 0;
-    nvc0->vbo_user &= clear_mask;
-    nvc0->constant_vbos &= clear_mask;
-    nvc0->vtxbufs_coherent &= clear_mask;
+    /* This replaces all bindings, those past count are unbound */
+    nvc0->vbo_user = 0;
+    nvc0->constant_vbos = 0;
+    nvc0->vtxbufs_coherent = 0;
 
-    if (!vb) {
-       clear_mask = ~u_bit_consecutive(0, count);
-       nvc0->vbo_user &= clear_mask;
-       nvc0->constant_vbos &= clear_mask;
-       nvc0->vtxbufs_coherent &= clear_mask;
+    if (!vb)
        return;
-    }
 
     for (i = 0; i < count; ++i) {
-       unsigned dst_index = i;
-
-       if (vb[i].is_user_buffer) {
-          nvc0->vbo_user |= 1 << dst_index;
-          nvc0->vtxbufs_coherent &= ~(1 << dst_index);
-       } else {
-          nvc0->vbo_user &= ~(1 << dst_index);
-
-          if (vb[i].buffer.resource &&
-              vb[i].buffer.resource->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT)
-             nvc0->vtxbufs_coherent |= (1 << dst_index);
-          else
-             nvc0->vtxbufs_coherent &= ~(1 << dst_index);
-       }
+       if (vb[i].is_user_buffer)
+          nvc0->vbo_user |= 1 << i;
+       else if (vb[i].buffer.resource &&
+                vb[i].buffer.resource->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT)
+          nvc0->vtxbufs_coherent |= 1 << i;
     }
 }
 
