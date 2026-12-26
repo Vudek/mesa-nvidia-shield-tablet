@@ -267,6 +267,9 @@ nouveau_transfer_write(struct nouveau_context *nv, struct nouveau_transfer *tx,
    if (buf->domain == NOUVEAU_BO_GART)
       NOUVEAU_DRV_STAT(nv->screen, buf_write_bytes_staging_sys, size);
 
+   if (nv->batch_lock)
+      simple_mtx_lock(nv->batch_lock);
+
    if (tx->bo)
       nv->copy_data(nv, buf->bo, buf->offset + base, buf->domain,
                     tx->bo, tx->offset + offset, NOUVEAU_BO_GART, size);
@@ -279,6 +282,17 @@ nouveau_transfer_write(struct nouveau_context *nv, struct nouveau_transfer *tx,
 
    nouveau_fence_ref(nv->fence, &buf->fence, nv->screen);
    nouveau_fence_ref(nv->fence, &buf->fence_wr, nv->screen);
+
+   /* The memory of transfers can only be freed after the submission. */
+   if (tx->bo)
+      nv->fence->work_bytes += size;
+   const bool submit = nouveau_fence_full(nv->fence);
+
+   if (nv->batch_lock)
+      simple_mtx_unlock(nv->batch_lock);
+
+   if (submit)
+      nouveau_fence_submit(buf->fence);
 }
 
 /* Does a CPU wait for the buffer's backing data to become reliably accessible
@@ -308,6 +322,15 @@ nouveau_buffer_sync(struct nouveau_context *nv,
    nouveau_fence_ref(NULL, &buf->fence_wr, nv->screen);
 
    return true;
+}
+
+static inline void
+nouveau_buffer_submit(struct nv04_resource *buf, unsigned rw)
+{
+   struct nouveau_fence *fence = rw == PIPE_MAP_READ ? buf->fence_wr : buf->fence;
+
+   if (fence)
+      nouveau_fence_submit(fence);
 }
 
 static inline bool
@@ -348,7 +371,11 @@ nouveau_buffer_transfer_del(struct nouveau_context *nv,
                             struct nouveau_transfer *tx)
 {
    if (tx->bo) {
-      nouveau_mm_bo_free(nv->fence, tx->bo, tx->mm);
+      struct nouveau_fence *fence = NULL;
+
+      nouveau_fence_ref_current(nv, &fence);
+      nouveau_mm_bo_free(fence, tx->bo, tx->mm);
+      nouveau_fence_ref(NULL, &fence, nv->screen);
       tx->bo = NULL;
       tx->mm = NULL;
       tx->map = NULL;
@@ -571,6 +598,7 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
                             PIPE_MAP_PERSISTENT))) {
          /* Discarding was not possible, must sync because
           * subsequent transfers might use UNSYNCHRONIZED. */
+         nouveau_buffer_submit(buf, usage & PIPE_MAP_READ_WRITE);
          nouveau_buffer_sync(nv, buf, usage & PIPE_MAP_READ_WRITE);
       } else
       if (usage & PIPE_MAP_DISCARD_RANGE) {
@@ -585,8 +613,10 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
       if (nouveau_buffer_busy(buf, PIPE_MAP_READ)) {
          if (usage & PIPE_MAP_DONTBLOCK)
             map = NULL;
-         else
+         else {
+            nouveau_buffer_submit(buf, usage & PIPE_MAP_READ_WRITE);
             nouveau_buffer_sync(nv, buf, usage & PIPE_MAP_READ_WRITE);
+         }
       } else {
          /* It is expected that the returned buffer be a representation of the
           * data in question, so we must copy it over from the buffer. */

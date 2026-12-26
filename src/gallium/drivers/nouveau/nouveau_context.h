@@ -43,6 +43,14 @@ struct nouveau_context {
     * needs GPU ordering/visibility or switches the active bufctx. */
    void (*flush_batch)(struct nouveau_context *nv);
 
+   /* Submits the pushbuf with batch_lock, if the fence isn't submitted yet.
+    * NULL if the driver doesn't batch. */
+   void (*submit_fence)(struct nouveau_fence *);
+
+   /* Has to be held to write to the pushbuf while it can have a batch, as
+    * other contexts flush it. NULL if the driver doesn't batch. */
+   simple_mtx_t *batch_lock;
+
    struct {
       uint8_t *map;
       unsigned id;

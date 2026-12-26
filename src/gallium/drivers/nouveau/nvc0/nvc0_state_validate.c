@@ -804,7 +804,7 @@ nvc0_switch_pipe_context(struct nvc0_context *ctx_to)
 
    simple_mtx_assert_locked(&ctx_to->screen->state_lock);
    if (ctx_from && ctx_from != ctx_to)
-      nvc0_batch_flush(ctx_from);
+      nvc0_batch_flush_locked(ctx_from);
    if (ctx_from)
       ctx_to->state = ctx_from->state;
    else

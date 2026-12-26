@@ -595,7 +595,7 @@ nvc0_prim_gl(unsigned prim)
 static bool
 nvc0_draw_vbo_kick_notify(struct nouveau_context *context)
 {
-   _nouveau_fence_update(context->screen, true);
+   _nouveau_fence_update(context->screen, context);
    return true;
 }
 
@@ -1117,6 +1117,9 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    unsigned count_total = 0;
    bool batchable = nvc0_draw_can_batch(nvc0, info, indirect);
 
+   /* dont wanna start trippin */
+   simple_mtx_lock(&nvc0->screen->state_lock);
+
    if (nvc0->draw_batch_active && nvc0->draw_batch_fence &&
        nvc0->base.fence != nvc0->draw_batch_fence) {
       /* A mid-batch wait/kick advanced the context fence; resource fences
@@ -1127,8 +1130,11 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    }
 
    if (nvc0->draw_batch_active &&
-       (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit))
-      nvc0_batch_flush(nvc0);
+       (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit ||
+        nouveau_fence_full(nvc0->base.fence)))
+      nvc0_batch_flush_locked(nvc0);
+   else if (nouveau_fence_full(nvc0->base.fence))
+      PUSH_KICK(push); /* so that the memory can be freed */
 
    const bool batch_reuse = batchable && nvc0->draw_batch_active;
 
@@ -1139,9 +1145,6 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
      */
 
    unsigned drawid = drawid_offset;
-
-   /* dont wanna start trippin */
-   simple_mtx_lock(&nvc0->screen->state_lock);
 
    /* NOTE: caller must ensure that (min_index + index_bias) is >= 0 */
    if (info->index_bounds_valid) {
@@ -1273,7 +1276,6 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    }
 
    PUSH_KICK(push);
-   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0->base.kick_notify = nvc0_default_kick_notify;
 
@@ -1284,4 +1286,5 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }

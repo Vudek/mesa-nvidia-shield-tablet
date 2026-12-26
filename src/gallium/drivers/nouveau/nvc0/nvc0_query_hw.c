@@ -43,9 +43,13 @@ nvc0_hw_query_allocate(struct nvc0_context *nvc0, struct nvc0_query *q,
       if (hq->mm) {
          if (hq->state == NVC0_HW_QUERY_STATE_READY)
             nouveau_mm_free(hq->mm);
-         else
-            nouveau_fence_work(nvc0->base.fence,
-                               nouveau_mm_free_work, hq->mm);
+         else {
+            struct nouveau_fence *fence = NULL;
+
+            nouveau_fence_ref_current(&nvc0->base, &fence);
+            nouveau_fence_work(fence, nouveau_mm_free_work, hq->mm);
+            nouveau_fence_ref(NULL, &fence, nvc0->base.screen);
+         }
       }
    }
    if (size) {
@@ -145,8 +149,12 @@ nvc0_hw_begin_query(struct nvc0_context *nvc0, struct nvc0_query *q)
    struct nvc0_hw_query *hq = nvc0_hw_query(q);
    bool ret = true;
 
-   if (hq->funcs && hq->funcs->begin_query)
+   if (hq->funcs && hq->funcs->begin_query) {
+      nvc0_batch_flush(nvc0);
       return hq->funcs->begin_query(nvc0, hq);
+   }
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
 
    /* For occlusion queries we have to change the storage, because a previous
     * query might set the initial render condition to false even *after* we re-
@@ -220,6 +228,7 @@ nvc0_hw_begin_query(struct nvc0_context *nvc0, struct nvc0_query *q)
       break;
    }
    hq->state = NVC0_HW_QUERY_STATE_ACTIVE;
+   simple_mtx_unlock(&nvc0->screen->state_lock);
    return ret;
 }
 
@@ -230,9 +239,12 @@ nvc0_hw_end_query(struct nvc0_context *nvc0, struct nvc0_query *q)
    struct nvc0_hw_query *hq = nvc0_hw_query(q);
 
    if (hq->funcs && hq->funcs->end_query) {
+      nvc0_batch_flush(nvc0);
       hq->funcs->end_query(nvc0, hq);
       return;
    }
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
 
    if (hq->state != NVC0_HW_QUERY_STATE_ACTIVE) {
       /* some queries don't require 'begin' to be called (e.g. GPU_FINISHED) */
@@ -302,6 +314,7 @@ nvc0_hw_end_query(struct nvc0_context *nvc0, struct nvc0_query *q)
    }
    if (hq->is64bit)
       nouveau_fence_ref(nvc0->base.fence, &hq->fence, nvc0->base.screen);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static bool
