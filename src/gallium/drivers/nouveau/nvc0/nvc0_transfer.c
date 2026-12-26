@@ -371,9 +371,13 @@ nvc0_mt_sync(struct nvc0_context *nvc0, struct nv50_miptree *mt, unsigned usage)
          NOUVEAU_BO_WR : NOUVEAU_BO_RD;
       return !BO_WAIT(&nvc0->screen->base, mt->base.bo, access, nvc0->base.client);
    }
-   if (usage & PIPE_MAP_WRITE)
-      return !mt->base.fence || nouveau_fence_wait(mt->base.fence, &nvc0->base.debug);
-   return !mt->base.fence_wr || nouveau_fence_wait(mt->base.fence_wr, &nvc0->base.debug);
+
+   struct nouveau_fence *fence =
+      (usage & PIPE_MAP_WRITE) ? mt->base.fence : mt->base.fence_wr;
+   if (!fence)
+      return true;
+   nouveau_fence_submit(fence);
+   return nouveau_fence_wait(fence, &nvc0->base.debug);
 }
 
 /* Return a referenced BO for a readback larger than the mm slab pool.
@@ -433,6 +437,7 @@ nvc0_large_upload_bo(struct nvc0_context *nvc0, uint32_t size, int *slot_out)
    nvc0->upload_staging_next = (idx + 1) % ARRAY_SIZE(nvc0->upload_staging);
 
    if (slot->fence) {
+      nouveau_fence_submit(slot->fence);
       if (!nouveau_fence_wait(slot->fence, &nvc0->base.debug))
          return NULL;
       nouveau_fence_ref(NULL, &slot->fence, nvc0->base.screen);
@@ -692,7 +697,6 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
             tx->rect[0].base += mt->layer_stride;
          tx->rect[1].base += tx->nblocksy * tx->base.stride;
       }
-      nvc0_batch_end_copy(nvc0);
       NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_transfers_wr, 1);
 
       if (tx->upload_staging_slot >= 0) {
@@ -707,6 +711,8 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
          /* Allow the copies above to finish executing before freeing the source */
          nouveau_mm_bo_free(nvc0->base.fence, tx->rect[1].bo, tx->mm);
       }
+      /* Without the lock, the current fence can be replaced. */
+      nvc0_batch_end_copy(nvc0);
    } else {
       if (tx->mm)
          nouveau_mm_free(tx->mm);

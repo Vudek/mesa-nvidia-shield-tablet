@@ -16,6 +16,10 @@
 
 struct util_debug_callback;
 
+/* Submit the pushbuf if more than this waits for the fence */
+#define NOUVEAU_FENCE_WORK_MAX 64
+#define NOUVEAU_FENCE_WORK_BYTES_MAX (4 << 20)
+
 struct nouveau_fence_work {
    struct list_head list;
    void (*func)(void *);
@@ -31,6 +35,7 @@ struct nouveau_fence {
    int ref;
    uint32_t sequence;
    uint32_t work_count;
+   uint32_t work_bytes; /* staging memory of transfers that waits for it */
    struct list_head work;
 };
 
@@ -59,11 +64,20 @@ nouveau_fence_list_destroy(struct nouveau_fence_list *fence_list)
    simple_mtx_destroy(&fence_list->lock);
 }
 
+static inline bool
+nouveau_fence_full(const struct nouveau_fence *fence)
+{
+   return fence->work_count > NOUVEAU_FENCE_WORK_MAX ||
+          fence->work_bytes > NOUVEAU_FENCE_WORK_BYTES_MAX;
+}
+
 void nouveau_fence_list_drain(struct nouveau_screen *screen);
 
 /* unlocked versions, use with care */
 
-void _nouveau_fence_update(struct nouveau_screen *, bool flushed);
+/* submitted is the context whose pushbuf is being submitted, or NULL */
+void _nouveau_fence_update(struct nouveau_screen *,
+                           struct nouveau_context *submitted);
 /** returns false on error */
 MUST_CHECK bool _nouveau_fence_next(struct nouveau_context *);
 void _nouveau_fence_ref(struct nouveau_fence *, struct nouveau_fence **);
@@ -72,9 +86,10 @@ void _nouveau_fence_ref(struct nouveau_fence *, struct nouveau_fence **);
 MUST_CHECK bool nouveau_fence_new(struct nouveau_context *, struct nouveau_fence **);
 void nouveau_fence_cleanup(struct nouveau_context *);
 bool nouveau_fence_work(struct nouveau_fence *, void (*)(void *), void *);
-void nouveau_fence_update(struct nouveau_screen *, bool flushed);
 /** returns false on error */
 MUST_CHECK bool nouveau_fence_next_if_current(struct nouveau_context *, struct nouveau_fence *);
+void nouveau_fence_ref_current(struct nouveau_context *, struct nouveau_fence **);
+void nouveau_fence_submit(struct nouveau_fence *);
 bool nouveau_fence_wait(struct nouveau_fence *, struct util_debug_callback *);
 bool nouveau_fence_signalled(struct nouveau_fence *);
 void nouveau_fence_ref(struct nouveau_fence *, struct nouveau_fence **,
