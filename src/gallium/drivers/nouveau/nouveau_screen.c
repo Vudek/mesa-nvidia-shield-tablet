@@ -223,7 +223,7 @@ nouveau_pushbuf_cb(struct nouveau_pushbuf *push)
       if (!p->context->kick_notify(p->context))
          return false;
    } else {
-      _nouveau_fence_update(p->screen, true);
+      _nouveau_fence_update(p->screen, NULL);
    }
 
    NOUVEAU_DRV_STAT(p->screen, pushbuf_count, 1);
