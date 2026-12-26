@@ -1718,11 +1718,6 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
-   /* The 3D engine runs blits in order with the draws, and switching to the 2D
-    * engine and back waits for idle, so keep blits in the batch.
-    */
-   nvc0_batch_prepare(nvc0, batchable);
-
    if (util_format_is_depth_or_stencil(info->dst.resource->format)) {
       if (!(info->mask & PIPE_MASK_ZS))
          return;
@@ -1792,6 +1787,12 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       eng3d = true;
 
    simple_mtx_lock(&nvc0->screen->state_lock);
+
+   /* The 3D engine runs blits in order with the draws, and switching to the 2D
+    * engine and back waits for idle, so keep blits in the batch.
+    */
+   nvc0_batch_prepare(nvc0, batchable);
+
    if (nvc0->screen->num_occlusion_queries_active)
       IMMED_NVC0(push, NVC0_3D(SAMPLECNT_ENABLE), 0);
 
