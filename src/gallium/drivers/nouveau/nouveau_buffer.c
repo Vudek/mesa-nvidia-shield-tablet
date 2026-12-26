@@ -173,10 +173,22 @@ nouveau_buffer_destroy(struct pipe_screen *pscreen,
    NOUVEAU_DRV_STAT(nouveau_screen(pscreen), buf_obj_current_count, -1);
 }
 
+#define NOUVEAU_TRANSFER_DISCARD \
+   (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)
+
+/* Largest staging buffer that may wait for the open draw batch */
+#define NOUVEAU_BATCH_STAGING_MAX (256 << 10)
+
 enum nouveau_transfer_direction {
    NOUVEAU_TRANSFER_UPLOAD,   /* CPU writes staging; GPU reads it */
    NOUVEAU_TRANSFER_READBACK, /* GPU writes staging; CPU reads it */
 };
+
+static unsigned
+nouveau_transfer_staging_size(const struct pipe_box *box)
+{
+   return align(box->width, 4) + (box->x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK);
+}
 
 /* Set up a staging area for the transfer. This is either done in "regular"
  * system memory if the driver supports push_data (nv50+) and the data is
@@ -188,7 +200,7 @@ nouveau_transfer_staging(struct nouveau_context *nv,
                          enum nouveau_transfer_direction direction)
 {
    const unsigned adj = tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK;
-   const unsigned size = align(tx->base.box.width, 4) + adj;
+   const unsigned size = nouveau_transfer_staging_size(&tx->base.box);
 
    if (!nv->push_data || direction != NOUVEAU_TRANSFER_UPLOAD)
       permit_pb = false;
@@ -419,10 +431,6 @@ nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
    return ret;
 }
 
-
-#define NOUVEAU_TRANSFER_DISCARD \
-   (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)
-
 /* Checks whether it is possible to completely discard the memory backing this
  * resource. This can be useful if we would otherwise have to wait for a read
  * operation to complete on this data.
@@ -473,22 +481,34 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
    struct nv04_resource *buf = nv04_resource(resource);
 
    if (nv->flush_batch) {
-      /* Application streaming writes (glBufferSubData on STREAM/WC VBOs)
-       * are write-only and either discard the range or write never-valid
-       * bytes.  They can stay inside the open draw batch; everything else
-       * (readback, mixed maps, VRAM) must order against submitted work. */
-      const bool write_only_gart =
+      /* Most maps don't have to submit the draws before them:
+       * - In GART, the CPU gets memory that they don't use, a staging buffer,
+       *   or waits for a fence, which submits them. Large and imported buffers
+       *   have no fence, so the kernel has to wait for them.
+       * - In VRAM (which is what the L2 caches on Tegra), reads use the copy
+       *   for the CPU, and writes go through the pushbuf or a staging buffer.
+       *   The GPU waits for the draws when it switches to the copy.
+       *   But without a valid copy for the CPU, the contents have to be read
+       *   back, unless they're all replaced.
+       */
+      const bool user = buf->status & (NOUVEAU_BUFFER_STATUS_USER_PTR |
+                                       NOUVEAU_BUFFER_STATUS_USER_MEMORY);
+      const bool cached =
+         buf->data && !(buf->status & NOUVEAU_BUFFER_STATUS_GPU_WRITING);
+      const bool replaced =
          (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
-         buf->domain == NOUVEAU_BO_GART &&
-         !(buf->status & (NOUVEAU_BUFFER_STATUS_USER_PTR |
-                          NOUVEAU_BUFFER_STATUS_USER_MEMORY));
-      const bool discardish =
-         (usage & (PIPE_MAP_UNSYNCHRONIZED |
-                   PIPE_MAP_DISCARD_WHOLE_RESOURCE |
-                   PIPE_MAP_DISCARD_RANGE)) ||
-         !util_ranges_intersect(&buf->valid_buffer_range,
-                                box->x, box->x + box->width);
-      if (!(write_only_gart && discardish))
+         ((usage & NOUVEAU_TRANSFER_DISCARD) ||
+          !util_ranges_intersect(&buf->valid_buffer_range,
+                                 box->x, box->x + box->width));
+
+      /* The staging buffer of a copy can only be freed after the batch was
+       * submitted, so don't collect large ones. */
+      if (user ||
+          (buf->domain == NOUVEAU_BO_GART && !buf->mm &&
+           !(usage & PIPE_MAP_UNSYNCHRONIZED)) ||
+          (buf->domain != NOUVEAU_BO_GART &&
+           !(buf->domain == NOUVEAU_BO_VRAM && (cached || replaced) &&
+             box->width <= NOUVEAU_BATCH_STAGING_MAX)))
          nv->flush_batch(nv);
    }
 
