@@ -1117,6 +1117,9 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    unsigned count_total = 0;
    bool batchable = nvc0_draw_can_batch(nvc0, info, indirect);
 
+   /* dont wanna start trippin */
+   simple_mtx_lock(&nvc0->screen->state_lock);
+
    if (nvc0->draw_batch_active && nvc0->draw_batch_fence &&
        nvc0->base.fence != nvc0->draw_batch_fence) {
       /* A mid-batch wait/kick advanced the context fence; resource fences
@@ -1128,7 +1131,7 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 
    if (nvc0->draw_batch_active &&
        (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit))
-      nvc0_batch_flush(nvc0);
+      nvc0_batch_flush_locked(nvc0);
 
    const bool batch_reuse = batchable && nvc0->draw_batch_active;
 
@@ -1139,9 +1142,6 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
      */
 
    unsigned drawid = drawid_offset;
-
-   /* dont wanna start trippin */
-   simple_mtx_lock(&nvc0->screen->state_lock);
 
    /* NOTE: caller must ensure that (min_index + index_bias) is >= 0 */
    if (info->index_bounds_valid) {
