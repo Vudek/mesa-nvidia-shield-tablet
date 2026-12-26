@@ -153,7 +153,7 @@ nvc0_validate_fb(struct nvc0_context *nvc0)
 
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_FB);
 
-   nvc0_zcull_disable(nvc0);
+   nvc0_zcull_validate_fb(nvc0);
 
    BEGIN_NVC0(push, NVC0_3D(SCREEN_SCISSOR_HORIZ), 2);
    PUSH_DATA (push, fb->width << 16);

@@ -420,6 +420,7 @@ extern void nvc0_clear(struct pipe_context *, unsigned buffers,
                        double depth, unsigned stencil);
 extern void nvc0_init_surface_functions(struct nvc0_context *);
 void nvc0_zcull_disable(struct nvc0_context *);
+void nvc0_zcull_validate_fb(struct nvc0_context *);
 void nvc0_zcull_resource_written(struct nvc0_context *, struct pipe_resource *);
 
 /* nvc0_tex.c */

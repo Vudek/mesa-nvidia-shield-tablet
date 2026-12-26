@@ -750,15 +750,50 @@ nvc0_clear_depth_stencil(struct pipe_context *pipe,
  * ZCULL keeps a low resolution copy of the depth buffer in on-chip RAM and
  * rejects hidden tiles before rasterization. The copy must always match the
  * depth buffer. Therefore it's only used after a clear of the whole depth
- * buffer, until the framebuffer changes or something else writes to it.
+ * buffer, until another depth buffer is bound or something else writes to it.
  */
 void
 nvc0_zcull_disable(struct nvc0_context *nvc0)
 {
-   if (nvc0->state.zcull) {
+   if (nvc0->state.zcull.id) {
       IMMED_NVC0(nvc0->base.pushbuf, NVC0_3D(ZCULL_REGION), 0x3f);
-      nvc0->state.zcull = false;
+      nvc0->state.zcull.id = 0;
    }
+}
+
+static bool
+nvc0_zcull_fb_allowed(const struct pipe_framebuffer_state *fb)
+{
+   if (!fb->zsbuf.texture)
+      return false;
+
+   /* nvc0_validate_fb() turns off the depth buffer in this case */
+   for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+      if (fb->cbufs[i].texture &&
+          !nouveau_bo_memtype(nv04_resource(fb->cbufs[i].texture)->bo))
+         return false;
+   }
+   return true;
+}
+
+/* Keeps ZCULL on if only the color buffers changed. */
+void
+nvc0_zcull_validate_fb(struct nvc0_context *nvc0)
+{
+   const struct pipe_framebuffer_state *fb = &nvc0->framebuffer;
+
+   if (!nvc0->state.zcull.id)
+      return;
+
+   if (!nvc0_zcull_fb_allowed(fb) ||
+       nv50_miptree(fb->zsbuf.texture)->zcull_id != nvc0->state.zcull.id ||
+       fb->zsbuf.format != nvc0->state.zcull.format ||
+       fb->zsbuf.level != nvc0->state.zcull.level ||
+       fb->zsbuf.first_layer != nvc0->state.zcull.layer ||
+       fb->zsbuf.last_layer != nvc0->state.zcull.layer ||
+       fb->width != nvc0->state.zcull.width ||
+       fb->height != nvc0->state.zcull.height)
+      nvc0_zcull_disable(nvc0);
 }
 
 /* For writes to a resource that don't go through the bound framebuffer. */
@@ -766,6 +801,8 @@ void
 nvc0_zcull_resource_written(struct nvc0_context *nvc0,
                             struct pipe_resource *res)
 {
+   nv50_miptree(res)->zcull_id = 0;
+
    if (nvc0->screen->zcull.ctxsw_size && nvc0->framebuffer.zsbuf.texture == res)
       nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
 }
@@ -821,19 +858,12 @@ nvc0_zcull_clear(struct nvc0_context *nvc0)
    uint32_t alloc[16];
    bool adaptive;
 
-   if (!info->ctxsw_size || !fb->zsbuf.texture || nvc0->cond_query)
+   if (!info->ctxsw_size || !nvc0_zcull_fb_allowed(fb) || nvc0->cond_query)
       goto disable;
 
    if (nv50_miptree(fb->zsbuf.texture)->ms_mode != NVC0_3D_MULTISAMPLE_MODE_MS1 ||
        nv50_surface(nvc0->fb_zsbuf)->depth != 1)
       goto disable;
-
-   /* nvc0_validate_fb() turns off the depth buffer in this case */
-   for (unsigned i = 0; i < fb->nr_cbufs; i++) {
-      if (fb->cbufs[i].texture &&
-          !nouveau_bo_memtype(nv04_resource(fb->cbufs[i].texture)->bo))
-         goto disable;
-   }
 
    switch (fb->zsbuf.format) {
    case PIPE_FORMAT_Z16_UNORM:
@@ -889,7 +919,16 @@ nvc0_zcull_clear(struct nvc0_context *nvc0)
    IMMED_NVC0(push, SUBC_3D(0x02fc), adaptive); /* ASSIGN_SUBREGIONS */
    IMMED_NVC0(push, SUBC_3D(0x0370), 1); /* REPORT_TYPE = depth test */
    IMMED_NVC0(push, SUBC_3D(0x12c8), 0x9); /* CLEAR_REGION, conservative */
-   nvc0->state.zcull = true;
+
+   if (!++nvc0->screen->zcull_last_id)
+      nvc0->screen->zcull_last_id = 1;
+   nv50_miptree(fb->zsbuf.texture)->zcull_id = nvc0->screen->zcull_last_id;
+   nvc0->state.zcull.id = nvc0->screen->zcull_last_id;
+   nvc0->state.zcull.format = fb->zsbuf.format;
+   nvc0->state.zcull.level = fb->zsbuf.level;
+   nvc0->state.zcull.layer = fb->zsbuf.first_layer;
+   nvc0->state.zcull.width = fb->width;
+   nvc0->state.zcull.height = fb->height;
    return;
 
 disable:

@@ -64,7 +64,13 @@ struct nvc0_graph_state {
    struct nvc0_transform_feedback_state *tfb;
    bool seamless_cube_map;
    bool post_depth_coverage;
-   bool zcull; /* the ZCULL region matches the bound depth buffer */
+   struct {
+      uint32_t id; /* the clear that set up the ZCULL region, 0 if it's off */
+      enum pipe_format format;
+      uint16_t width, height;
+      uint16_t layer;
+      uint8_t level;
+   } zcull;
 };
 
 struct nvc0_cb_binding {
@@ -92,6 +98,7 @@ struct nvc0_screen {
    struct nouveau_bo *poly_cache;
 
    struct drm_nouveau_get_zcull_info zcull; /* 0 if ZCULL can't be used */
+   uint32_t zcull_last_id;
 
    uint8_t gpc_count;
    uint16_t mp_count;
