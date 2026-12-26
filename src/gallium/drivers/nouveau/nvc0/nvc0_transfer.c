@@ -437,6 +437,7 @@ nvc0_large_upload_bo(struct nvc0_context *nvc0, uint32_t size, int *slot_out)
    nvc0->upload_staging_next = (idx + 1) % ARRAY_SIZE(nvc0->upload_staging);
 
    if (slot->fence) {
+      nouveau_fence_submit(slot->fence);
       if (!nouveau_fence_wait(slot->fence, &nvc0->base.debug))
          return NULL;
       nouveau_fence_ref(NULL, &slot->fence, nvc0->base.screen);
@@ -488,7 +489,9 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
    int ret;
    unsigned flags = 0;
 
-   nvc0_batch_flush(nvc0);
+   /* Uploads through a staging buffer don't touch the texture before the unmap */
+   if ((usage & PIPE_MAP_READ) || nvc0_mt_transfer_can_map_directly(mt))
+      nvc0_batch_flush(nvc0);
 
    if (nvc0_mt_transfer_can_map_directly(mt)) {
       ret = !nvc0_mt_sync(nvc0, mt, usage);
@@ -675,9 +678,8 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
    struct nv50_miptree *mt = nv50_miptree(tx->base.resource);
    unsigned i;
 
-   nvc0_batch_flush(nvc0);
-
    if (tx->base.usage & PIPE_MAP_DIRECTLY) {
+      nvc0_batch_flush(nvc0);
       pipe_resource_reference(&transfer->resource, NULL);
 
       FREE(tx);
@@ -685,6 +687,7 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
    }
 
    if (tx->base.usage & PIPE_MAP_WRITE) {
+      nvc0_batch_begin_copy(nvc0, (uint64_t)tx->base.layer_stride * tx->nlayers);
       for (i = 0; i < tx->nlayers; ++i) {
          nvc0->m2mf_copy_rect(nvc0, &tx->rect[0], &tx->rect[1],
                               tx->nblocksx, tx->nblocksy);
@@ -708,6 +711,8 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
          /* Allow the copies above to finish executing before freeing the source */
          nouveau_mm_bo_free(nvc0->base.fence, tx->rect[1].bo, tx->mm);
       }
+      /* Without the lock, the current fence can be replaced. */
+      nvc0_batch_end_copy(nvc0);
    } else {
       if (tx->mm)
          nouveau_mm_free(tx->mm);

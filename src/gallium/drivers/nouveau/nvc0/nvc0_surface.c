@@ -216,9 +216,8 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
    bool m2mf;
    unsigned dst_layer = dstz, src_layer = src_box->z;
 
-   nvc0_batch_flush(nvc0);
-
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
+      nvc0_batch_flush(nvc0);
       nouveau_copy_buffer(&nvc0->base,
                           nv04_resource(dst), dstx,
                           nv04_resource(src), src_box->x, src_box->width);
@@ -250,6 +249,8 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
       nv50_m2mf_rect_setup(&srect, src, src_level,
                            src_box->x, src_box->y, src_box->z);
 
+      /* the GPU doesn't need extra memory for this */
+      nvc0_batch_begin_copy(nvc0, 0);
       for (i = 0; i < src_box->depth; ++i) {
          nvc0->m2mf_copy_rect(nvc0, &drect, &srect, nx, ny);
 
@@ -263,8 +264,11 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
          else
             srect.base += src_mt->layer_stride;
       }
+      nvc0_batch_end_copy(nvc0);
       return;
    }
+
+   nvc0_batch_flush(nvc0);
 
    assert(nv50_2d_dst_format_faithful(dst->format));
    assert(nv50_2d_src_format_faithful(src->format));

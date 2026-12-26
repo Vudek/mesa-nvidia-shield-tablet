@@ -376,6 +376,8 @@ void nvc0_batch_flush(struct nvc0_context *);
 void nvc0_batch_flush_locked(struct nvc0_context *);
 bool nvc0_batch_prepare(struct nvc0_context *, bool batchable);
 void nvc0_batch_add(struct nvc0_context *);
+void nvc0_batch_begin_copy(struct nvc0_context *, uint64_t size);
+void nvc0_batch_end_copy(struct nvc0_context *);
 const void *nvc0_get_sample_locations(unsigned);
 
 /* nvc0_draw.c */
