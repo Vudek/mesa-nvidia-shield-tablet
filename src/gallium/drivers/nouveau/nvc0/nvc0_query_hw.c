@@ -308,8 +308,7 @@ nvc0_hw_end_query(struct nvc0_context *nvc0, struct nvc0_query *q)
    default:
       break;
    }
-   if (hq->is64bit)
-      nouveau_fence_ref(nvc0->base.fence, &hq->fence, nvc0->base.screen);
+   nouveau_fence_ref(nvc0->base.fence, &hq->fence, nvc0->base.screen);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
@@ -324,21 +323,28 @@ nvc0_hw_get_query_result(struct nvc0_context *nvc0, struct nvc0_query *q,
    uint64_t *data64 = (uint64_t *)hq->data;
    unsigned i;
 
-   if (hq->funcs && hq->funcs->get_query_result)
+   if (hq->funcs && hq->funcs->get_query_result) {
+      nvc0_batch_flush(nvc0);
       return hq->funcs->get_query_result(nvc0, hq, wait, result);
+   }
 
    if (hq->state != NVC0_HW_QUERY_STATE_READY)
       nvc0_hw_query_update(nvc0->base.client, q);
 
    if (hq->state != NVC0_HW_QUERY_STATE_READY) {
-      if (!wait) {
-         if (hq->state != NVC0_HW_QUERY_STATE_FLUSHED) {
-            hq->state = NVC0_HW_QUERY_STATE_FLUSHED;
-            /* flush for silly apps that spin on GL_QUERY_RESULT_AVAILABLE */
+      /* Submit the end of the query. This is needed even without waiting, for
+       * silly apps that spin on GL_QUERY_RESULT_AVAILABLE. Later draws can stay
+       * in the batch.
+       */
+      if (hq->fence == nvc0->base.fence) {
+         /* glDrawTransformFeedback gets here with state_lock, without a batch */
+         if (nvc0->draw_batch_active)
+            nvc0_batch_flush(nvc0);
+         else
             PUSH_KICK(nvc0->base.pushbuf);
-         }
-         return false;
       }
+      if (!wait)
+         return false;
       if (BO_WAIT(&nvc0->screen->base, hq->bo, NOUVEAU_BO_RD, nvc0->base.client))
          return false;
       NOUVEAU_DRV_STAT(&nvc0->screen->base, query_sync_count, 1);

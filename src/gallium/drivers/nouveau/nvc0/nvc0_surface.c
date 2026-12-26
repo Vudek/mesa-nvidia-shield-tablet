@@ -217,10 +217,22 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
    unsigned dst_layer = dstz, src_layer = src_box->z;
 
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
-      nvc0_batch_flush(nvc0);
+      /* without a domain, the CPU copies and maps the buffers */
+      const bool gpu = nv04_resource(dst)->domain && nv04_resource(src)->domain;
+
+      if (gpu)
+         nvc0_batch_begin_copy(nvc0, 0);
+      else
+         nvc0_batch_flush(nvc0);
       nouveau_copy_buffer(&nvc0->base,
                           nv04_resource(dst), dstx,
                           nv04_resource(src), src_box->x, src_box->width);
+      if (gpu) {
+         /* the destination can stay bound */
+         nvc0->base.vbo_dirty = true;
+         nvc0->cb_dirty = true;
+         nvc0_batch_end_copy(nvc0);
+      }
       NOUVEAU_DRV_STAT(&nvc0->screen->base, buf_copy_bytes, src_box->width);
       return;
    }
