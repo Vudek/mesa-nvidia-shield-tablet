@@ -173,10 +173,19 @@ nouveau_buffer_destroy(struct pipe_screen *pscreen,
    NOUVEAU_DRV_STAT(nouveau_screen(pscreen), buf_obj_current_count, -1);
 }
 
+#define NOUVEAU_TRANSFER_DISCARD \
+   (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)
+
 enum nouveau_transfer_direction {
    NOUVEAU_TRANSFER_UPLOAD,   /* CPU writes staging; GPU reads it */
    NOUVEAU_TRANSFER_READBACK, /* GPU writes staging; CPU reads it */
 };
+
+static unsigned
+nouveau_transfer_staging_size(const struct pipe_box *box)
+{
+   return align(box->width, 4) + (box->x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK);
+}
 
 /* Set up a staging area for the transfer. This is either done in "regular"
  * system memory if the driver supports push_data (nv50+) and the data is
@@ -188,7 +197,7 @@ nouveau_transfer_staging(struct nouveau_context *nv,
                          enum nouveau_transfer_direction direction)
 {
    const unsigned adj = tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK;
-   const unsigned size = align(tx->base.box.width, 4) + adj;
+   const unsigned size = nouveau_transfer_staging_size(&tx->base.box);
 
    if (!nv->push_data || direction != NOUVEAU_TRANSFER_UPLOAD)
       permit_pb = false;
@@ -392,10 +401,6 @@ nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
    return ret;
 }
 
-
-#define NOUVEAU_TRANSFER_DISCARD \
-   (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)
-
 /* Checks whether it is possible to completely discard the memory backing this
  * resource. This can be useful if we would otherwise have to wait for a read
  * operation to complete on this data.
@@ -448,8 +453,7 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
    if (nv->flush_batch) {
       /* Application streaming writes (glBufferSubData on STREAM/WC VBOs)
        * are write-only and either discard the range or write never-valid
-       * bytes.  They can stay inside the open draw batch; everything else
-       * (readback, mixed maps, VRAM) must order against submitted work. */
+       * bytes.  They can stay inside the open draw batch. */
       const bool write_only_gart =
          (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
          buf->domain == NOUVEAU_BO_GART &&
@@ -461,7 +465,19 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
                    PIPE_MAP_DISCARD_RANGE)) ||
          !util_ranges_intersect(&buf->valid_buffer_range,
                                 box->x, box->x + box->width);
-      if (!(write_only_gart && discardish))
+      /* Small writes to VRAM (which is what the L2 caches on Tegra) that
+       * replace the range go into the pushbuf.  Constant buffer updates are
+       * ordered with the draws, and the others switch to the P2MF subchannel,
+       * which waits for the draws before. */
+      const bool inline_vram =
+         (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
+         (usage & NOUVEAU_TRANSFER_DISCARD) &&
+         buf->domain == NOUVEAU_BO_VRAM && nv->push_data &&
+         nouveau_transfer_staging_size(box) <=
+            nv->screen->transfer_pushbuf_threshold;
+      /* Everything else (readback, mixed maps, larger VRAM uploads) must
+       * order against submitted work. */
+      if (!(write_only_gart && discardish) && !inline_vram)
          nv->flush_batch(nv);
    }
 
