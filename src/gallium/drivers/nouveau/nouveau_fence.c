@@ -396,11 +396,11 @@ nouveau_fence_work(struct nouveau_fence *fence,
    /* the fence might get deleted by fence_kick */
    screen = fence->screen;
 
-   nouveau_screen_fence_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
    list_add(&work->list, &fence->work);
    if (++fence->work_count > 64)
       nouveau_fence_kick(fence);
-   nouveau_screen_fence_unlock(screen);
+   simple_mtx_unlock(&screen->fence.lock);
    return true;
 }
 
@@ -426,23 +426,21 @@ void
 nouveau_fence_ref(struct nouveau_fence *fence, struct nouveau_fence **ref,
                   struct nouveau_screen *screen)
 {
-   struct nouveau_fence_list *fence_list = &screen->fence;
-
    if (*ref == fence)
       return;
 
-   nouveau_screen_fence_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
    _nouveau_fence_ref(fence, ref);
-   nouveau_screen_fence_unlock(screen);
+   simple_mtx_unlock(&screen->fence.lock);
 }
 
 bool
 nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *debug)
 {
    struct nouveau_screen *screen = fence->screen;
-   nouveau_screen_fence_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
    bool res = _nouveau_fence_wait(fence, debug);
-   nouveau_screen_fence_unlock(screen);
+   simple_mtx_unlock(&screen->fence.lock);
    return res;
 }
 
@@ -451,10 +449,10 @@ nouveau_fence_next_if_current(struct nouveau_context *nv, struct nouveau_fence *
 {
    bool result = true;
    struct nouveau_screen *screen = fence->screen;
-   nouveau_screen_fence_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
    if (nv->fence == fence)
       result = _nouveau_fence_next(nv);
-   nouveau_screen_fence_unlock(screen);
+   simple_mtx_unlock(&screen->fence.lock);
    return result;
 }
 
@@ -462,8 +460,8 @@ bool
 nouveau_fence_signalled(struct nouveau_fence *fence)
 {
    struct nouveau_screen *screen = fence->screen;
-   nouveau_screen_fence_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
    bool ret = _nouveau_fence_signalled(fence);
-   nouveau_screen_fence_unlock(screen);
+   simple_mtx_unlock(&screen->fence.lock);
    return ret;
 }

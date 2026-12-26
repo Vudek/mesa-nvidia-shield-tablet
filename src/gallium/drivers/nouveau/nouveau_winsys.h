@@ -6,7 +6,6 @@
 
 #include "pipe/p_defines.h"
 #include "util/os_misc.h"
-#include "util/u_atomic.h"
 
 #include "drm-uapi/drm.h"
 #include "nouveau.h"
@@ -25,35 +24,13 @@ PUSH_AVAIL(struct nouveau_pushbuf *push)
    return push->end - push->cur;
 }
 
-/* A single pipe_context cannot race with itself, so the screen-wide fence
- * lock only adds atomics on the common single-context game path. */
-static inline bool
-nouveau_screen_single_context(struct nouveau_screen *screen)
-{
-   return p_atomic_read(&screen->base.num_contexts) == 1;
-}
-
-static inline void
-nouveau_screen_fence_lock(struct nouveau_screen *screen)
-{
-   if (!nouveau_screen_single_context(screen))
-      simple_mtx_lock(&screen->fence.lock);
-}
-
-static inline void
-nouveau_screen_fence_unlock(struct nouveau_screen *screen)
-{
-   if (!nouveau_screen_single_context(screen))
-      simple_mtx_unlock(&screen->fence.lock);
-}
-
 static inline bool
 PUSH_SPACE_EX(struct nouveau_pushbuf *push, uint32_t size, uint32_t relocs, uint32_t pushes)
 {
    struct nouveau_pushbuf_priv *ppush = push->user_priv;
-   nouveau_screen_fence_lock(ppush->screen);
+   simple_mtx_lock(&ppush->screen->fence.lock);
    bool res = nouveau_pushbuf_space(push, size, relocs, pushes) == 0;
-   nouveau_screen_fence_unlock(ppush->screen);
+   simple_mtx_unlock(&ppush->screen->fence.lock);
    return res;
 }
 
@@ -99,9 +76,9 @@ static inline int
 PUSH_REFN(struct nouveau_pushbuf *push, struct nouveau_pushbuf_refn *refs, int nr)
 {
    struct nouveau_pushbuf_priv *ppush = push->user_priv;
-   nouveau_screen_fence_lock(ppush->screen);
+   simple_mtx_lock(&ppush->screen->fence.lock);
    int ret = nouveau_pushbuf_refn(push, refs, nr);
-   nouveau_screen_fence_unlock(ppush->screen);
+   simple_mtx_unlock(&ppush->screen->fence.lock);
    return ret;
 }
 
@@ -116,10 +93,10 @@ static inline void
 PUSH_KICK(struct nouveau_pushbuf *push)
 {
    struct nouveau_pushbuf_priv *ppush = push->user_priv;
-   nouveau_screen_fence_lock(ppush->screen);
+   simple_mtx_lock(&ppush->screen->fence.lock);
    int ASSERTED ret = nouveau_pushbuf_kick(push);
    assert(!ret);
-   nouveau_screen_fence_unlock(ppush->screen);
+   simple_mtx_unlock(&ppush->screen->fence.lock);
 }
 
 static inline int
@@ -129,9 +106,9 @@ PUSH_VAL(struct nouveau_pushbuf *push)
    if (!bctx || (bctx->relocs == 0 && list_is_empty(&bctx->pending)))
       return 0;
    struct nouveau_pushbuf_priv *ppush = push->user_priv;
-   nouveau_screen_fence_lock(ppush->screen);
+   simple_mtx_lock(&ppush->screen->fence.lock);
    int res = nouveau_pushbuf_validate(push);
-   nouveau_screen_fence_unlock(ppush->screen);
+   simple_mtx_unlock(&ppush->screen->fence.lock);
    return res;
 }
 
@@ -169,9 +146,9 @@ static inline int
 BO_MAP(struct nouveau_screen *screen, struct nouveau_bo *bo, uint32_t access, struct nouveau_client *client)
 {
    int res;
-   nouveau_screen_fence_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
    res = nouveau_bo_map(bo, access, client);
-   nouveau_screen_fence_unlock(screen);
+   simple_mtx_unlock(&screen->fence.lock);
    return res;
 }
 
@@ -179,9 +156,9 @@ static inline int
 BO_WAIT(struct nouveau_screen *screen, struct nouveau_bo *bo, uint32_t access, struct nouveau_client *client)
 {
    int res;
-   nouveau_screen_fence_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
    res = nouveau_bo_wait(bo, access, client);
-   nouveau_screen_fence_unlock(screen);
+   simple_mtx_unlock(&screen->fence.lock);
    return res;
 }
 
