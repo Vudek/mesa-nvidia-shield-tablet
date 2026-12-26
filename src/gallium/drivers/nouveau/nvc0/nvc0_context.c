@@ -111,7 +111,7 @@ nvc0_staging_trim(struct nvc0_context *nvc0)
    }
 }
 
-static void nvc0_batch_finish(struct nvc0_context *, bool);
+static void nvc0_submit_locked(struct nvc0_context *);
 
 static void
 nvc0_flush(struct pipe_context *pipe,
@@ -122,31 +122,19 @@ nvc0_flush(struct pipe_context *pipe,
 
    /* Another context can flush the batch at any time. */
    simple_mtx_lock(&nvc0->screen->state_lock);
-   if (nvc0->draw_batch_active) {
-      /* Combine the last batched draws with the requested fence: take the
-       * fence reference first, restore the default kick handler so it emits
-       * the fence into the batched pushbuf, then kick and clean up. */
-      if (fence)
-         nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
-                           nvc0->base.screen);
-      nvc0->base.kick_notify = nvc0_default_kick_notify;
-      nvc0_batch_finish(nvc0, true);
-   } else {
-      if (fence)
-         nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
-                           nvc0->base.screen);
-      PUSH_KICK(nvc0->base.pushbuf); /* fencing handled in kick_notify */
-   }
+   if (fence)
+      nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
+                        nvc0->base.screen);
+   nvc0_submit_locked(nvc0);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0_staging_trim(nvc0);
    nouveau_context_update_frame_stats(&nvc0->base);
 }
 
-/* Kick any deferred 3D draws and restore the per-draw state.  Used when an
- * operation that cannot be folded into the current batch is about to run. */
-static void
-nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
+/* Submits the open batch, if there is one, and restores the per-draw state. */
+void
+nvc0_batch_flush_locked(struct nvc0_context *nvc0)
 {
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
 
@@ -155,12 +143,8 @@ nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
    if (!nvc0->draw_batch_active)
       return;
 
-   bool fence_changed = nvc0->draw_batch_fence &&
-                        nvc0->base.fence != nvc0->draw_batch_fence;
    if (nvc0->draw_batch_fence)
       nouveau_fence_ref(NULL, &nvc0->draw_batch_fence, nvc0->base.screen);
-   if (fence_changed)
-      nvc0->state.flushed = true;
 
    nvc0->draw_batch_active = false;
    nvc0->draw_batch_count = 0;
@@ -170,11 +154,11 @@ nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
    nvc0->draw_batch_index_limit = 0;
    nvc0->draw_batch_index_format = 0;
 
-   if (default_notify)
-      nvc0->base.kick_notify = nvc0_default_kick_notify;
+   /* This also emits the fence. Otherwise each wait for something in this batch
+    * would have to submit the pushbuf again. */
+   nvc0->base.kick_notify = nvc0_default_kick_notify;
    nouveau_pushbuf_bufctx(push, nvc0->bufctx_3d);
    PUSH_KICK(push);
-   nvc0->base.kick_notify = nvc0_default_kick_notify;
 
    nouveau_pushbuf_bufctx(push, NULL);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
@@ -182,10 +166,14 @@ nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
 }
 
-void
-nvc0_batch_flush_locked(struct nvc0_context *nvc0)
+/* Submits the pushbuf, with a batch or not. */
+static void
+nvc0_submit_locked(struct nvc0_context *nvc0)
 {
-   nvc0_batch_finish(nvc0, false);
+   if (nvc0->draw_batch_active)
+      nvc0_batch_flush_locked(nvc0);
+   else
+      PUSH_KICK(nvc0->base.pushbuf); /* fencing handled in kick_notify */
 }
 
 void
@@ -200,6 +188,18 @@ static void
 nvc0_context_flush_batch(struct nouveau_context *nv)
 {
    nvc0_batch_flush(nvc0_context(&nv->pipe));
+}
+
+/* The fence can belong to another context than the one of this thread. */
+static void
+nvc0_context_submit_fence(struct nouveau_fence *fence)
+{
+   struct nvc0_context *nvc0 = nvc0_context(&fence->context->pipe);
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   if (fence->state < NOUVEAU_FENCE_STATE_FLUSHED)
+      nvc0_submit_locked(nvc0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
@@ -422,7 +422,7 @@ nvc0_default_kick_notify(struct nouveau_context *context)
 
    if (!_nouveau_fence_next(context))
       return false;
-   _nouveau_fence_update(context->screen, true);
+   _nouveau_fence_update(context->screen, context);
 
    nvc0->state.flushed = true;
    return true;
@@ -567,6 +567,7 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    nvc0->base.kick_notify = nvc0_default_kick_notify;
    nvc0->base.pushbuf->rsvd_kick = 5;
    nvc0->base.flush_batch = nvc0_context_flush_batch;
+   nvc0->base.submit_fence = nvc0_context_submit_fence;
    nvc0->base.batch_lock = &screen->state_lock;
 
    {

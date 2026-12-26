@@ -216,7 +216,8 @@ nouveau_fence_cleanup(struct nouveau_context *nv)
 }
 
 void
-_nouveau_fence_update(struct nouveau_screen *screen, bool flushed)
+_nouveau_fence_update(struct nouveau_screen *screen,
+                      struct nouveau_context *submitted)
 {
    struct nouveau_fence *fence;
    struct nouveau_fence *next = NULL;
@@ -224,6 +225,14 @@ _nouveau_fence_update(struct nouveau_screen *screen, bool flushed)
    u32 sequence = fence_list->update(&screen->base);
 
    simple_mtx_assert_locked(&fence_list->lock);
+
+   /* Waiting for these fences doesn't have to submit anything anymore. */
+   if (submitted) {
+      for (fence = fence_list->head; fence; fence = fence->next)
+         if (fence->context == submitted &&
+             fence->state == NOUVEAU_FENCE_STATE_EMITTED)
+            fence->state = NOUVEAU_FENCE_STATE_FLUSHED;
+   }
 
    /* If running under drm-shim, let all fences be signalled so things run to
     * completion (avoids a hang at the end of shader-db).
@@ -250,12 +259,6 @@ _nouveau_fence_update(struct nouveau_screen *screen, bool flushed)
    fence_list->head = next;
    if (!next)
       fence_list->tail = NULL;
-
-   if (flushed) {
-      for (fence = next; fence; fence = fence->next)
-         if (fence->state == NOUVEAU_FENCE_STATE_EMITTED)
-            fence->state = NOUVEAU_FENCE_STATE_FLUSHED;
-   }
 }
 
 #define NOUVEAU_FENCE_MAX_SPINS (1 << 31)
@@ -271,7 +274,7 @@ _nouveau_fence_signalled(struct nouveau_fence *fence)
       return true;
 
    if (fence->state >= NOUVEAU_FENCE_STATE_EMITTED)
-      _nouveau_fence_update(screen, false);
+      _nouveau_fence_update(screen, NULL);
 
    return fence->state == NOUVEAU_FENCE_STATE_SIGNALLED;
 }
@@ -305,7 +308,7 @@ nouveau_fence_kick(struct nouveau_fence *fence)
          return false;
    }
 
-   _nouveau_fence_update(screen, false);
+   _nouveau_fence_update(screen, NULL);
 
    return true;
 }
@@ -335,7 +338,7 @@ _nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *deb
          return false;
       }
 
-      _nouveau_fence_update(screen, false);
+      _nouveau_fence_update(screen, NULL);
       if (fence->state != NOUVEAU_FENCE_STATE_SIGNALLED)
          return false;
 
@@ -356,7 +359,7 @@ _nouveau_fence_next(struct nouveau_context *nv)
    simple_mtx_assert_locked(&fence_list->lock);
 
    if (nv->fence->state < NOUVEAU_FENCE_STATE_EMITTING) {
-      if (p_atomic_read(&nv->fence->ref) > 1)
+      if (p_atomic_read(&nv->fence->ref) > 1 || nv->fence->work_count)
          _nouveau_fence_emit(nv->fence);
       else
          return true;
@@ -398,7 +401,11 @@ nouveau_fence_work(struct nouveau_fence *fence,
 
    simple_mtx_lock(&screen->fence.lock);
    list_add(&work->list, &fence->work);
-   if (++fence->work_count > 64)
+   /* If the context has a batch, its pushbuf can only be submitted with
+    * batch_lock. nvc0_draw_vbo() and nouveau_transfer_write() do this. */
+   if (++fence->work_count > NOUVEAU_FENCE_WORK_MAX &&
+       (fence->state >= NOUVEAU_FENCE_STATE_FLUSHED ||
+        !fence->context->batch_lock))
       nouveau_fence_kick(fence);
    simple_mtx_unlock(&screen->fence.lock);
    return true;
@@ -432,6 +439,30 @@ nouveau_fence_ref(struct nouveau_fence *fence, struct nouveau_fence **ref,
    simple_mtx_lock(&screen->fence.lock);
    _nouveau_fence_ref(fence, ref);
    simple_mtx_unlock(&screen->fence.lock);
+}
+
+/* Another thread can submit the batch, which replaces the current fence. So
+ * nv->fence can't be used without batch_lock while there is a batch.
+ */
+void
+nouveau_fence_ref_current(struct nouveau_context *nv, struct nouveau_fence **ref)
+{
+   simple_mtx_lock(&nv->screen->fence.lock);
+   _nouveau_fence_ref(nv->fence, ref);
+   simple_mtx_unlock(&nv->screen->fence.lock);
+}
+
+/* Submits the batch that the fence belongs to, if there is one. Waiting for the
+ * fence would do this as well, but without batch_lock. So call this before
+ * waiting for a fence without that lock.
+ */
+void
+nouveau_fence_submit(struct nouveau_fence *fence)
+{
+   /* The context can be gone if the fence has been submitted. */
+   if (fence->state < NOUVEAU_FENCE_STATE_FLUSHED &&
+       fence->context->submit_fence)
+      fence->context->submit_fence(fence);
 }
 
 bool
