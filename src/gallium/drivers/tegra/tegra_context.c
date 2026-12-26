@@ -163,7 +163,8 @@ tegra_get_query_result_resource(struct pipe_context *pcontext,
    struct tegra_context *context = to_tegra_context(pcontext);
 
    context->gpu->get_query_result_resource(context->gpu, query, flags,
-                                           result_type, index, resource,
+                                           result_type, index,
+                                           tegra_resource_unwrap(resource),
                                            offset);
 }
 
@@ -513,6 +514,7 @@ tegra_set_framebuffer_state(struct pipe_context *pcontext,
    if (unwrapped.zsbuf.texture)
       unwrapped.zsbuf.texture =
          tegra_resource_unwrap(unwrapped.zsbuf.texture);
+   unwrapped.resolve = tegra_resource_unwrap(unwrapped.resolve);
 
    context->gpu->set_framebuffer_state(context->gpu, &unwrapped);
 }
@@ -611,6 +613,19 @@ tegra_set_shader_buffers(struct pipe_context *pcontext, mesa_shader_stage shader
                          unsigned writable_bitmask)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_shader_buffer buf[PIPE_MAX_SHADER_BUFFERS];
+   unsigned i;
+
+   /* the GPU driver must see its own resources, not tegra wrappers */
+   if (count && buffers) {
+      assert(count <= PIPE_MAX_SHADER_BUFFERS);
+      memcpy(buf, buffers, count * sizeof(*buffers));
+
+      for (i = 0; i < count; i++)
+         buf[i].buffer = tegra_resource_unwrap(buf[i].buffer);
+
+      buffers = buf;
+   }
 
    context->gpu->set_shader_buffers(context->gpu, shader, start, count,
                                     buffers, writable_bitmask);
@@ -623,6 +638,18 @@ tegra_set_shader_images(struct pipe_context *pcontext, mesa_shader_stage shader,
                         const struct pipe_image_view *images)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_image_view img[PIPE_MAX_SHADER_IMAGES];
+   unsigned i;
+
+   if (count && images) {
+      assert(count <= PIPE_MAX_SHADER_IMAGES);
+      memcpy(img, images, count * sizeof(*images));
+
+      for (i = 0; i < count; i++)
+         img[i].resource = tegra_resource_unwrap(img[i].resource);
+
+      images = img;
+   }
 
    context->gpu->set_shader_images(context->gpu, shader, start, count,
                                    unbind_num_trailing_slots, images);
@@ -1154,7 +1181,9 @@ tegra_create_texture_handle(struct pipe_context *pcontext,
 {
    struct tegra_context *context = to_tegra_context(pcontext);
 
-   return context->gpu->create_texture_handle(context->gpu, view, state);
+   return context->gpu->create_texture_handle(context->gpu,
+                                              tegra_sampler_view_unwrap(view),
+                                              state);
 }
 
 static void tegra_delete_texture_handle(struct pipe_context *pcontext,
@@ -1177,8 +1206,11 @@ static uint64_t tegra_create_image_handle(struct pipe_context *pcontext,
                                           const struct pipe_image_view *image)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_image_view gpu = *image;
 
-   return context->gpu->create_image_handle(context->gpu, image);
+   gpu.resource = tegra_resource_unwrap(image->resource);
+
+   return context->gpu->create_image_handle(context->gpu, &gpu);
 }
 
 static void tegra_delete_image_handle(struct pipe_context *pcontext,
