@@ -461,6 +461,19 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
                                              &mm_config);
    screen->mm_VRAM = nouveau_mm_create(dev, NOUVEAU_BO_VRAM, &mm_config);
 
+   /* Tegra has no VRAM, but newer kernels put buffers that are requested there
+    * in system memory which the GPU's L2 may cache, unlike buffers that the CPU
+    * maps. Older kernels refuse the allocation.
+    */
+   if (screen->is_uma && !dev->vram_size) {
+      struct nouveau_bo *bo = NULL;
+
+      if (!nouveau_bo_new(dev, NOUVEAU_BO_VRAM, 0, 4096, NULL, &bo)) {
+         screen->uma_private_vram = true;
+         nouveau_bo_ref(NULL, &bo);
+      }
+   }
+
    return 0;
 
 err:

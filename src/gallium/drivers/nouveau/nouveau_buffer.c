@@ -834,6 +834,15 @@ nouveau_buffer_create(struct pipe_screen *pscreen,
          buffer->domain = NOUVEAU_BO_GART;
    }
 
+   /* Upload static vertex, index and constant data through staging copies
+    * instead of CPU mappings, so that the GPU's L2 may cache it.
+    */
+   if (screen->uma_private_vram && buffer->domain == NOUVEAU_BO_GART &&
+       !(buffer->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
+       (buffer->base.usage == PIPE_USAGE_DEFAULT || buffer->base.usage == PIPE_USAGE_IMMUTABLE) &&
+       (buffer->base.bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER)))
+      buffer->domain = NOUVEAU_BO_VRAM;
+
    ret = nouveau_buffer_allocate(screen, buffer, buffer->domain);
 
    if (ret == false)
