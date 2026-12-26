@@ -317,12 +317,21 @@ tegra_screen_resource_from_handle(struct pipe_screen *pscreen,
 {
    struct tegra_screen *screen = to_tegra_screen(pscreen);
    struct tegra_resource *resource;
+   struct pipe_resource tmpl = *template;
 
    resource = calloc(1, sizeof(*resource));
    if (!resource)
       return NULL;
 
-   resource->gpu = screen->gpu->resource_from_handle(screen->gpu, template,
+   /*
+    * Multi-planar imports chain the planes through template->next, and the
+    * new resource takes over the reference to the next plane. Keep that link
+    * on the wrapper only: if the GPU resource had a copy of it as well, the
+    * next plane would be released twice when the image is destroyed.
+    */
+   tmpl.next = NULL;
+
+   resource->gpu = screen->gpu->resource_from_handle(screen->gpu, &tmpl,
                                                      handle, usage);
    if (!resource->gpu) {
       free(resource);
@@ -352,6 +361,7 @@ tegra_screen_resource_from_handle(struct pipe_screen *pscreen,
    memcpy(&resource->base, resource->gpu, sizeof(*resource->gpu));
    pipe_reference_init(&resource->base.reference, 1);
    resource->base.screen = &screen->base;
+   resource->base.next = template->next;
 
    return &resource->base;
 }
