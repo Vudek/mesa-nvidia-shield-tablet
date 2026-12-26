@@ -70,10 +70,8 @@ static bool
 nvc0_get_query_result(struct pipe_context *pipe, struct pipe_query *pq,
                       bool wait, union pipe_query_result *result)
 {
-   struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nvc0_query *q = nvc0_query(pq);
-   nvc0_batch_flush(nvc0);
-   return q->funcs->get_query_result(nvc0, q, wait, result);
+   return q->funcs->get_query_result(nvc0_context(pipe), q, wait, result);
 }
 
 static void

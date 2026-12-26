@@ -283,9 +283,12 @@ nvc0_texture_barrier(struct pipe_context *pipe, unsigned flags)
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_prepare(nvc0, true);
+   PUSH_SPACE(push, 2);
    IMMED_NVC0(push, NVC0_3D(SERIALIZE), 0);
    IMMED_NVC0(push, NVC0_3D(TEX_CACHE_CTL), 0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
@@ -298,7 +301,9 @@ nvc0_memory_barrier(struct pipe_context *pipe, unsigned flags)
    if (!(flags & ~PIPE_BARRIER_UPDATE))
       return;
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_prepare(nvc0, true);
+   PUSH_SPACE(push, 2);
 
    if (flags & PIPE_BARRIER_MAPPED_BUFFER) {
       for (i = 0; i < nvc0->num_vtxbufs; ++i) {
@@ -345,6 +350,8 @@ nvc0_memory_barrier(struct pipe_context *pipe, unsigned flags)
       nvc0->cb_dirty = true;
    if (flags & (PIPE_BARRIER_VERTEX_BUFFER | PIPE_BARRIER_INDEX_BUFFER))
       nvc0->base.vbo_dirty = true;
+
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
