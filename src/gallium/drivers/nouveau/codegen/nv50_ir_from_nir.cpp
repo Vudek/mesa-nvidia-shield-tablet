@@ -24,6 +24,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_schedule.h"
 
 #include "util/u_debug.h"
 #include "util/u_prim.h"
@@ -3457,6 +3458,24 @@ Converter::run()
 
    nir_divergence_analysis(nir);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, true);
+
+   /* codegen keeps the order of the instructions, so in chains like
+    * "c += texture(...)" each fetch waits for the one before. On GK20A all
+    * misses go to LPDDR3, so start the fetches early, as long as there are
+    * registers for that.
+    */
+   if (info->target == 0xea && nir->info.stage == MESA_SHADER_FRAGMENT) {
+      const nir_schedule_options sched_opts = {
+         /* live scalar channels */
+         .threshold = 32,
+      };
+
+      NIR_PASS(_, nir, nir_schedule, &sched_opts);
+      /* The scheduler moves output stores, but RA doesn't keep the exported
+       * registers live.
+       */
+      NIR_PASS(_, nir, nv_nir_move_stores_to_end);
+   }
 
    // Garbage collect dead instructions
    nir_sweep(nir);
