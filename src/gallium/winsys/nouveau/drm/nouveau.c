@@ -590,6 +590,7 @@ struct nouveau_bo_priv {
    /* what nouveau_bo_new() was called with */
    uint32_t new_flags;
    uint32_t new_align;
+   uint32_t new_memtype; /* the kernel may have picked an uncompressed one */
    uint64_t new_size;
    /* when it was put into the cache of released BOs */
    int64_t cached_at;
@@ -720,7 +721,7 @@ nouveau_bo_cache_get_idle(struct nouveau_device_priv *nvdev, uint32_t flags,
    list_for_each_entry(struct nouveau_bo_priv, nvbo, &nvdev->cache.list, head) {
       if (nvbo->imported || nvbo->new_size != size ||
           nvbo->new_flags != flags || nvbo->new_align != align ||
-          nvbo->base.config.nvc0.memtype != memtype ||
+          nvbo->new_memtype != memtype ||
           nvbo->base.config.nvc0.tile_mode != tile_mode)
          continue;
 
@@ -915,6 +916,7 @@ nouveau_bo_new(struct nouveau_device *dev, uint32_t flags, uint32_t align, uint6
 
    nvbo->new_flags = flags;
    nvbo->new_align = align;
+   nvbo->new_memtype = config ? config->nvc0.memtype : 0;
    nvbo->new_size = size;
 
    ret = drmCommandWriteRead(drm->fd, DRM_NOUVEAU_GEM_NEW, &req, sizeof(req));
