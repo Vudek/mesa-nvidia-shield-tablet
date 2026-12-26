@@ -176,6 +176,9 @@ nouveau_buffer_destroy(struct pipe_screen *pscreen,
 #define NOUVEAU_TRANSFER_DISCARD \
    (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)
 
+/* Largest staging buffer that may wait for the open draw batch */
+#define NOUVEAU_BATCH_STAGING_MAX (256 << 10)
+
 enum nouveau_transfer_direction {
    NOUVEAU_TRANSFER_UPLOAD,   /* CPU writes staging; GPU reads it */
    NOUVEAU_TRANSFER_READBACK, /* GPU writes staging; CPU reads it */
@@ -457,33 +460,31 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
    struct nv04_resource *buf = nv04_resource(resource);
 
    if (nv->flush_batch) {
-      /* Application streaming writes (glBufferSubData on STREAM/WC VBOs)
-       * are write-only and either discard the range or write never-valid
-       * bytes.  They can stay inside the open draw batch. */
-      const bool write_only_gart =
+      /* Most maps don't have to submit the draws before them:
+       * - In GART, the CPU gets memory that they don't use, a staging buffer,
+       *   or waits for a fence, which submits them.
+       * - In VRAM (which is what the L2 caches on Tegra), reads use the copy
+       *   for the CPU, and writes go through the pushbuf or a staging buffer.
+       *   The GPU waits for the draws when it switches to the copy.
+       *   But without a valid copy for the CPU, the contents have to be read
+       *   back, unless they're all replaced.
+       */
+      const bool user = buf->status & (NOUVEAU_BUFFER_STATUS_USER_PTR |
+                                       NOUVEAU_BUFFER_STATUS_USER_MEMORY);
+      const bool cached =
+         buf->data && !(buf->status & NOUVEAU_BUFFER_STATUS_GPU_WRITING);
+      const bool replaced =
          (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
-         buf->domain == NOUVEAU_BO_GART &&
-         !(buf->status & (NOUVEAU_BUFFER_STATUS_USER_PTR |
-                          NOUVEAU_BUFFER_STATUS_USER_MEMORY));
-      const bool discardish =
-         (usage & (PIPE_MAP_UNSYNCHRONIZED |
-                   PIPE_MAP_DISCARD_WHOLE_RESOURCE |
-                   PIPE_MAP_DISCARD_RANGE)) ||
-         !util_ranges_intersect(&buf->valid_buffer_range,
-                                box->x, box->x + box->width);
-      /* Small writes to VRAM (which is what the L2 caches on Tegra) that
-       * replace the range go into the pushbuf.  Constant buffer updates are
-       * ordered with the draws, and the others switch to the P2MF subchannel,
-       * which waits for the draws before. */
-      const bool inline_vram =
-         (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
-         (usage & NOUVEAU_TRANSFER_DISCARD) &&
-         buf->domain == NOUVEAU_BO_VRAM && nv->push_data &&
-         nouveau_transfer_staging_size(box) <=
-            nv->screen->transfer_pushbuf_threshold;
-      /* Everything else (readback, mixed maps, larger VRAM uploads) must
-       * order against submitted work. */
-      if (!(write_only_gart && discardish) && !inline_vram)
+         ((usage & NOUVEAU_TRANSFER_DISCARD) ||
+          !util_ranges_intersect(&buf->valid_buffer_range,
+                                 box->x, box->x + box->width));
+
+      /* The staging buffer of a copy can only be freed after the batch was
+       * submitted, so don't collect large ones. */
+      if (user ||
+          (buf->domain != NOUVEAU_BO_GART &&
+           !(buf->domain == NOUVEAU_BO_VRAM && (cached || replaced) &&
+             box->width <= NOUVEAU_BATCH_STAGING_MAX)))
          nv->flush_batch(nv);
    }
 
