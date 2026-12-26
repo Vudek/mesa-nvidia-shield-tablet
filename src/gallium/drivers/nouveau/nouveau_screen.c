@@ -93,6 +93,9 @@ nouveau_screen_fence_finish(struct pipe_screen *screen,
                             struct pipe_fence_handle *pfence,
                             uint64_t timeout)
 {
+   /* Without this, polling for a deferred fence would never end. */
+   nouveau_fence_submit(nouveau_fence(pfence));
+
    if (!timeout)
       return nouveau_fence_signalled(nouveau_fence(pfence));
 

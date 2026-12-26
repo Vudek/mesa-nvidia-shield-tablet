@@ -125,6 +125,11 @@ nvc0_flush(struct pipe_context *pipe,
    if (fence)
       nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
                         nvc0->base.screen);
+   if (flags & PIPE_FLUSH_DEFERRED) {
+      /* The fence is submitted with the draws, or when someone asks for it. */
+      simple_mtx_unlock(&nvc0->screen->state_lock);
+      return;
+   }
    nvc0_submit_locked(nvc0);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 
