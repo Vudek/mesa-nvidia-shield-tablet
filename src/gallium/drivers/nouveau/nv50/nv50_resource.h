@@ -61,6 +61,7 @@ struct nv50_miptree {
    uint8_t ms_x;      /* log2 of number of samples in x/y dimension */
    uint8_t ms_y;
    uint8_t ms_mode;
+   uint32_t zcull_id; /* see nvc0_graph_state::zcull */
 };
 
 static inline struct nv50_miptree *

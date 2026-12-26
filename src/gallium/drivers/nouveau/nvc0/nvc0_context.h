@@ -419,6 +419,9 @@ extern void nvc0_clear(struct pipe_context *, unsigned buffers,
                        const union pipe_color_union *color,
                        double depth, unsigned stencil);
 extern void nvc0_init_surface_functions(struct nvc0_context *);
+void nvc0_zcull_disable(struct nvc0_context *);
+void nvc0_zcull_validate_fb(struct nvc0_context *);
+void nvc0_zcull_resource_written(struct nvc0_context *, struct pipe_resource *);
 
 /* nvc0_tex.c */
 bool nvc0_validate_tic(struct nvc0_context *nvc0, int s);
