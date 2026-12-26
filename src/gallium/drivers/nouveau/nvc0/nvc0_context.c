@@ -228,6 +228,37 @@ nvc0_batch_add(struct nvc0_context *nvc0)
    nvc0->draw_batch_count++;
 }
 
+/* The source of a copy can only be freed after the batch was submitted, so
+ * don't collect large ones. Submitting costs little compared to these.
+ */
+#define NVC0_BATCH_COPY_MAX (256 << 10)
+
+/* Call these around copies by the copy engine. Small ones are added to the open
+ * batch. They run in order with the draws, because the GPU waits for idle when
+ * it switches to another engine and back.
+ */
+void
+nvc0_batch_begin_copy(struct nvc0_context *nvc0, uint64_t size)
+{
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_prepare(nvc0, size <= NVC0_BATCH_COPY_MAX);
+}
+
+void
+nvc0_batch_end_copy(struct nvc0_context *nvc0)
+{
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+
+   /* The texture cache isn't flushed for textures that stay bound. */
+   PUSH_SPACE(push, 1);
+   IMMED_NVC0(push, NVC0_3D(TEX_CACHE_CTL), 0);
+
+   if (nvc0->draw_batch_active)
+      nvc0_batch_add(nvc0);
+
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+}
+
 void
 nvc0_batch_flush(struct nvc0_context *nvc0)
 {

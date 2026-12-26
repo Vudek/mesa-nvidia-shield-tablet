@@ -484,7 +484,9 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
    int ret;
    unsigned flags = 0;
 
-   nvc0_batch_flush(nvc0);
+   /* Uploads through a staging buffer don't touch the texture before the unmap */
+   if ((usage & PIPE_MAP_READ) || nvc0_mt_transfer_can_map_directly(mt))
+      nvc0_batch_flush(nvc0);
 
    if (nvc0_mt_transfer_can_map_directly(mt)) {
       ret = !nvc0_mt_sync(nvc0, mt, usage);
@@ -671,9 +673,8 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
    struct nv50_miptree *mt = nv50_miptree(tx->base.resource);
    unsigned i;
 
-   nvc0_batch_flush(nvc0);
-
    if (tx->base.usage & PIPE_MAP_DIRECTLY) {
+      nvc0_batch_flush(nvc0);
       pipe_resource_reference(&transfer->resource, NULL);
 
       FREE(tx);
@@ -681,6 +682,7 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
    }
 
    if (tx->base.usage & PIPE_MAP_WRITE) {
+      nvc0_batch_begin_copy(nvc0, (uint64_t)tx->base.layer_stride * tx->nlayers);
       for (i = 0; i < tx->nlayers; ++i) {
          nvc0->m2mf_copy_rect(nvc0, &tx->rect[0], &tx->rect[1],
                               tx->nblocksx, tx->nblocksy);
@@ -690,6 +692,7 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
             tx->rect[0].base += mt->layer_stride;
          tx->rect[1].base += tx->nblocksy * tx->base.stride;
       }
+      nvc0_batch_end_copy(nvc0);
       NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_transfers_wr, 1);
 
       if (tx->upload_staging_slot >= 0) {
