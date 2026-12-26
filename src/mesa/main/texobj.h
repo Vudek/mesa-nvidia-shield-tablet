@@ -96,42 +96,13 @@ _mesa_reference_texobj(struct gl_texture_object **ptr,
       _mesa_reference_texobj_(ptr, tex);
 }
 
-/* Non-atomic reference update for a share group with only one context.
- * Shared contexts keep the existing atomic implementation. */
-static inline void
-_mesa_reference_texobj_ctx(struct gl_context *ctx,
-                           struct gl_texture_object **ptr,
-                           struct gl_texture_object *tex)
-{
-   assert(ptr);
-   if (*ptr == tex)
-      return;
-
-   if (likely(ctx->Shared->RefCount == 1)) {
-      if (*ptr) {
-         struct gl_texture_object *oldTex = *ptr;
-         assert(oldTex->RefCount > 0);
-         if (--oldTex->RefCount == 0)
-            _mesa_delete_texture_object(ctx, oldTex);
-      }
-      if (tex) {
-         assert(tex->RefCount > 0);
-         tex->RefCount++;
-      }
-      *ptr = tex;
-      return;
-   }
-
-   _mesa_reference_texobj_(ptr, tex);
-}
-
 /**
  * Lock a texture for updating.  See also _mesa_lock_context_textures().
  */
 static inline void
 _mesa_lock_texture(struct gl_context *ctx, struct gl_texture_object *texObj)
 {
-   if (!ctx->TexturesLocked && ctx->Shared->RefCount != 1)
+   if (!ctx->TexturesLocked)
       simple_mtx_lock(&ctx->Shared->TexMutex);
    ctx->Shared->TextureStateStamp++;
    (void) texObj;
@@ -141,7 +112,7 @@ static inline void
 _mesa_unlock_texture(struct gl_context *ctx, struct gl_texture_object *texObj)
 {
    (void) texObj;
-   if (!ctx->TexturesLocked && ctx->Shared->RefCount != 1)
+   if (!ctx->TexturesLocked)
       simple_mtx_unlock(&ctx->Shared->TexMutex);
 }
 

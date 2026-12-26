@@ -1418,7 +1418,7 @@ unbind_texobj_from_texunits(struct gl_context *ctx,
 
       if (texObj == unit->CurrentTex[index]) {
          /* Bind the default texture for this unit/target */
-         _mesa_reference_texobj_ctx(ctx, &unit->CurrentTex[index],
+         _mesa_reference_texobj(&unit->CurrentTex[index],
                                 ctx->Shared->DefaultTex[index]);
          unit->_BoundTextures &= ~(1 << index);
       }
@@ -1440,7 +1440,7 @@ unbind_texobj_from_image_units(struct gl_context *ctx,
       struct gl_image_unit *unit = &ctx->ImageUnits[i];
 
       if (texObj == unit->TexObj) {
-         _mesa_reference_texobj_ctx(ctx, &unit->TexObj, NULL);
+         _mesa_reference_texobj(&unit->TexObj, NULL);
          *unit = _mesa_default_image_unit(ctx);
       }
    }
@@ -1459,7 +1459,7 @@ unbind_textures_from_unit(struct gl_context *ctx, GLuint unit)
       const GLuint index = ffs(texUnit->_BoundTextures) - 1;
       struct gl_texture_object *texObj = ctx->Shared->DefaultTex[index];
 
-      _mesa_reference_texobj_ctx(ctx, &texUnit->CurrentTex[index], texObj);
+      _mesa_reference_texobj(&texUnit->CurrentTex[index], texObj);
 
       texUnit->_BoundTextures &= ~(1 << index);
       ctx->NewState |= _NEW_TEXTURE_OBJECT;
@@ -1530,15 +1530,17 @@ delete_textures(struct gl_context *ctx, GLsizei n, const GLuint *textures)
             /* The texture _name_ is now free for re-use.
              * Remove it from the hash table now.
              */
-            _mesa_HashRemove(&ctx->Shared->TexObjects, delObj->Name);
+            _mesa_HashLockMutex(&ctx->Shared->TexObjects);
+            _mesa_HashRemoveLocked(&ctx->Shared->TexObjects, delObj->Name);
             _mesa_texture_name_cache_invalidate(ctx->Shared, delObj->Name);
+            _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
 
             st_texture_release_all_sampler_views(st_context(ctx), delObj);
 
             /* Unreference the texobj.  If refcount hits zero, the texture
              * will be deleted.
              */
-            _mesa_reference_texobj_ctx(ctx, &delObj, NULL);
+            _mesa_reference_texobj(&delObj, NULL);
          }
       }
    }
@@ -1672,7 +1674,7 @@ bind_texture_object(struct gl_context *ctx, unsigned unit,
    /* If the refcount on the previously bound texture is decremented to
     * zero, it'll be deleted here.
     */
-   _mesa_reference_texobj_ctx(ctx, &texUnit->CurrentTex[targetIndex], texObj);
+   _mesa_reference_texobj(&texUnit->CurrentTex[targetIndex], texObj);
 
    ctx->Texture.NumCurrentTexUsed = MAX2(ctx->Texture.NumCurrentTexUsed,
                                          unit + 1);
@@ -1723,13 +1725,11 @@ _mesa_lookup_or_create_texture(struct gl_context *ctx, GLenum target,
       /* Use a default texture object */
       newTexObj = ctx->Shared->DefaultTex[targetIndex];
    } else {
-      const bool lock_hash = ctx->Shared->RefCount != 1;
       const unsigned cache_slot = texName & 63u;
       struct gl_texture_object_cache_entry *cache =
          &ctx->Shared->TexObjectCache[cache_slot];
 
-      if (lock_hash)
-         _mesa_HashLockMutex(&ctx->Shared->TexObjects);
+      _mesa_HashLockMutex(&ctx->Shared->TexObjects);
 
       /* non-default texture object */
       if (cache->name == texName && cache->obj) {
@@ -1742,8 +1742,7 @@ _mesa_lookup_or_create_texture(struct gl_context *ctx, GLenum target,
          }
       }
       if (newTexObj) {
-         if (lock_hash)
-            _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+         _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
 
          /* error checking */
          if (!no_error &&
@@ -1762,8 +1761,7 @@ _mesa_lookup_or_create_texture(struct gl_context *ctx, GLenum target,
          if (!no_error && _mesa_is_desktop_gl_core(ctx)) {
             _mesa_error(ctx, GL_INVALID_OPERATION,
                         "%s(non-gen name)", caller);
-            if (lock_hash)
-               _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+            _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
             return NULL;
          }
 
@@ -1771,8 +1769,7 @@ _mesa_lookup_or_create_texture(struct gl_context *ctx, GLenum target,
          newTexObj = _mesa_new_texture_object(ctx, texName, target);
          if (!newTexObj) {
             _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", caller);
-            if (lock_hash)
-               _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+            _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
             return NULL;
          }
 
@@ -1780,8 +1777,7 @@ _mesa_lookup_or_create_texture(struct gl_context *ctx, GLenum target,
          _mesa_HashInsertLocked(&ctx->Shared->TexObjects, texName, newTexObj);
          cache->name = texName;
          cache->obj = newTexObj;
-         if (lock_hash)
-            _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
+         _mesa_HashUnlockMutex(&ctx->Shared->TexObjects);
       }
    }
 
@@ -2165,7 +2161,7 @@ _mesa_IsTexture( GLuint texture )
 void
 _mesa_lock_context_textures( struct gl_context *ctx )
 {
-   if (!ctx->TexturesLocked && ctx->Shared->RefCount != 1)
+   if (!ctx->TexturesLocked)
       simple_mtx_lock(&ctx->Shared->TexMutex);
 
    if (ctx->Shared->TextureStateStamp != ctx->TextureStateTimestamp) {
@@ -2180,7 +2176,7 @@ void
 _mesa_unlock_context_textures( struct gl_context *ctx )
 {
    assert(ctx->Shared->TextureStateStamp == ctx->TextureStateTimestamp);
-   if (!ctx->TexturesLocked && ctx->Shared->RefCount != 1)
+   if (!ctx->TexturesLocked)
       simple_mtx_unlock(&ctx->Shared->TexMutex);
 }
 
