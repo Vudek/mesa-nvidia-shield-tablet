@@ -233,6 +233,7 @@ nvc0_batch_begin_copy(struct nvc0_context *nvc0, uint64_t size)
 {
    simple_mtx_lock(&nvc0->screen->state_lock);
    nvc0_batch_prepare(nvc0, size <= NVC0_BATCH_COPY_MAX);
+   nvc0->base.fence->work_bytes += size;
 }
 
 void
