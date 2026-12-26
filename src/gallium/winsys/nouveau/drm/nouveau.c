@@ -572,6 +572,7 @@ struct nouveau_bo_priv {
    uint64_t map_handle;
    uint32_t name;
    uint32_t access;
+   uint32_t writes; /* number of submitted writes */
 
    /* Last client/pushbuf kref assignment for fast repeated references. */
    struct nouveau_client *cached_client;
@@ -938,24 +939,37 @@ cli_kref_set(struct nouveau_client *client, struct nouveau_bo *bo,
    return 0;
 }
 
-int
-nouveau_bo_wait(struct nouveau_bo *bo, uint32_t access, struct nouveau_client *client)
+/* Submits the commands that use the BO. Returns whether the kernel has to be
+ * asked to wait for them. The caller can then call nouveau_bo_wait_idle()
+ * without holding any lock, and has to call nouveau_bo_wait_end() if that
+ * succeeded.
+ */
+bool
+nouveau_bo_wait_begin(struct nouveau_bo *bo, uint32_t access,
+                      struct nouveau_client *client, uint32_t *writes)
 {
-   struct nouveau_drm *drm = nouveau_drm(&bo->device->object);
    struct nouveau_bo_priv *nvbo = nouveau_bo(bo);
-   struct drm_nouveau_gem_cpu_prep req;
    struct nouveau_pushbuf *push;
-   int ret = 0;
 
    if (!(access & NOUVEAU_BO_RDWR))
-      return 0;
+      return false;
 
    push = cli_push_get(client, bo);
    if (push)
       nouveau_pushbuf_kick(push);
 
    if (!nvbo->head.next && !(nvbo->access & NOUVEAU_BO_WR) && !(access & NOUVEAU_BO_WR))
-      return 0;
+      return false;
+
+   *writes = nvbo->writes;
+   return true;
+}
+
+int
+nouveau_bo_wait_idle(struct nouveau_bo *bo, uint32_t access)
+{
+   struct nouveau_drm *drm = nouveau_drm(&bo->device->object);
+   struct drm_nouveau_gem_cpu_prep req;
 
    req.handle = bo->handle;
    req.flags = 0;
@@ -964,9 +978,31 @@ nouveau_bo_wait(struct nouveau_bo *bo, uint32_t access, struct nouveau_client *c
    if (access & NOUVEAU_BO_NOBLOCK)
       req.flags |= NOUVEAU_GEM_CPU_PREP_NOWAIT;
 
-   ret = drmCommandWrite(drm->fd, DRM_NOUVEAU_GEM_CPU_PREP, &req, sizeof(req));
-   if (ret == 0)
+   return drmCommandWrite(drm->fd, DRM_NOUVEAU_GEM_CPU_PREP, &req, sizeof(req));
+}
+
+void
+nouveau_bo_wait_end(struct nouveau_bo *bo, uint32_t writes)
+{
+   struct nouveau_bo_priv *nvbo = nouveau_bo(bo);
+
+   /* another thread can have submitted a write during the wait */
+   if (nvbo->writes == writes)
       nvbo->access = 0;
+}
+
+int
+nouveau_bo_wait(struct nouveau_bo *bo, uint32_t access, struct nouveau_client *client)
+{
+   uint32_t writes;
+   int ret;
+
+   if (!nouveau_bo_wait_begin(bo, access, client, &writes))
+      return 0;
+
+   ret = nouveau_bo_wait_idle(bo, access);
+   if (ret == 0)
+      nouveau_bo_wait_end(bo, writes);
    return ret;
 }
 
@@ -1273,9 +1309,10 @@ pushbuf_submit(struct nouveau_pushbuf *push, struct nouveau_object *chan)
             bo->offset = info->offset;
          }
 
-         if (kref->write_domains &&
-             !(nouveau_bo(bo)->access & NOUVEAU_BO_WR))
+         if (kref->write_domains) {
             nouveau_bo(bo)->access |= NOUVEAU_BO_WR;
+            nouveau_bo(bo)->writes++;
+         }
       }
 
       krec = krec->next;

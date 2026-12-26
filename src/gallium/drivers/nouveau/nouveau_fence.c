@@ -327,16 +327,33 @@ _nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *deb
 
    if (fence->state < NOUVEAU_FENCE_STATE_SIGNALLED) {
       NOUVEAU_DRV_STAT(screen, any_non_kernel_fence_sync_count, 1);
-      int ret = nouveau_bo_wait(fence->bo, NOUVEAU_BO_RDWR, screen->client);
+      struct nouveau_fence *ref = NULL;
+      uint32_t writes;
+      int ret = 0;
+
+      /* Don't block other threads while the GPU is busy. They could drop the
+       * last reference to the fence.
+       */
+      _nouveau_fence_ref(fence, &ref);
+      if (nouveau_bo_wait_begin(fence->bo, NOUVEAU_BO_RDWR, screen->client, &writes)) {
+         simple_mtx_unlock(&fence_list->lock);
+         ret = nouveau_bo_wait_idle(fence->bo, NOUVEAU_BO_RDWR);
+         simple_mtx_lock(&fence_list->lock);
+         if (ret == 0)
+            nouveau_bo_wait_end(fence->bo, writes);
+      }
       if (ret) {
          debug_printf("Wait on fence %u (ack = %u, next = %u) errored with %s !\n",
                       fence->sequence,
                       fence_list->sequence_ack, fence_list->sequence, strerror(ret));
+         _nouveau_fence_ref(NULL, &ref);
          return false;
       }
 
       _nouveau_fence_update(screen, false);
-      if (fence->state != NOUVEAU_FENCE_STATE_SIGNALLED)
+      const bool signalled = fence->state == NOUVEAU_FENCE_STATE_SIGNALLED;
+      _nouveau_fence_ref(NULL, &ref);
+      if (!signalled)
          return false;
 
       if (debug && debug->debug_message)
