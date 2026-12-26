@@ -1086,14 +1086,10 @@ nvc0_draw_can_batch(struct nvc0_context *nvc0,
       return false;
    if (indirect)
       return false;
-   if (nvc0->vbo_user || info->has_user_indices)
-      return false;
    if (!nvc0->vertex || nvc0->vertex->need_conversion)
       return false;
    if (!nvc0->vertprog || !nvc0->vertprog->translated ||
        nvc0->vertprog->vp.edgeflag < PIPE_MAX_ATTRIBS)
-      return false;
-   if (nvc0->state.vbo_mode)
       return false;
    if (nvc0->num_tfbbufs || nvc0->cond_query)
       return false;
@@ -1249,6 +1245,13 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    if (batchable && (drew || nvc0->draw_batch_active)) {
       if (drew)
          nvc0_batch_add(nvc0);
+      /* The uploaded arrays aren't reused before the GPU is done with them.
+       * Don't collect more of them if they needed extra memory.
+       */
+      const bool runout = nvc0->vbo_user && nvc0->base.scratch.runout;
+      nvc0_release_user_vbufs(nvc0);
+      if (runout)
+         nvc0_batch_flush_locked(nvc0);
       simple_mtx_unlock(&nvc0->screen->state_lock);
       return;
    }
