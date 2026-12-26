@@ -1799,15 +1799,6 @@ static ALWAYS_INLINE void
 bind_texture(struct gl_context *ctx, GLenum target, GLuint texName,
              GLenum texunit, bool no_error, const char *caller)
 {
-   if (target == GL_TEXTURE_2D && texName != 0 &&
-       ctx->Shared->RefCount == 1) {
-      struct gl_texture_object *cur =
-         ctx->Texture.Unit[texunit].CurrentTex[TEXTURE_2D_INDEX];
-      if (cur && cur->Target == GL_TEXTURE_2D &&
-          !cur->DeletePending && cur->Name == texName)
-         return;
-   }
-
    struct gl_texture_object *newTexObj =
       _mesa_lookup_or_create_texture(ctx, target, texName, no_error, false,
                                      caller);
