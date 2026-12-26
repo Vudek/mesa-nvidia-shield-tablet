@@ -120,6 +120,8 @@ nvc0_flush(struct pipe_context *pipe,
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+   /* Another context can flush the batch at any time. */
+   simple_mtx_lock(&nvc0->screen->state_lock);
    if (nvc0->draw_batch_active) {
       /* Combine the last batched draws with the requested fence: take the
        * fence reference first, restore the default kick handler so it emits
@@ -135,6 +137,7 @@ nvc0_flush(struct pipe_context *pipe,
                            nvc0->base.screen);
       PUSH_KICK(nvc0->base.pushbuf); /* fencing handled in kick_notify */
    }
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0_staging_trim(nvc0);
    nouveau_context_update_frame_stats(&nvc0->base);
@@ -146,6 +149,8 @@ static void
 nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
 {
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
 
    if (!nvc0->draw_batch_active)
       return;
@@ -178,9 +183,17 @@ nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
 }
 
 void
-nvc0_batch_flush(struct nvc0_context *nvc0)
+nvc0_batch_flush_locked(struct nvc0_context *nvc0)
 {
    nvc0_batch_finish(nvc0, false);
+}
+
+void
+nvc0_batch_flush(struct nvc0_context *nvc0)
+{
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
@@ -262,7 +275,8 @@ nvc0_memory_barrier(struct pipe_context *pipe, unsigned flags)
 static void
 nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
 {
-   struct nouveau_pushbuf *push = nvc0_context(pipe)->base.pushbuf;
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    int string_words = len / 4;
    int data_words;
 
@@ -273,6 +287,7 @@ nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
       data_words = string_words;
    else
       data_words = string_words + !!(len & 3);
+   simple_mtx_lock(&nvc0->screen->state_lock);
    BEGIN_NIC0(push, SUBC_3D(NV04_GRAPH_NOP), data_words);
    if (string_words)
       PUSH_DATAp(push, str, string_words);
@@ -281,6 +296,7 @@ nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
       memcpy(&data, &str[string_words * 4], len & 3);
       PUSH_DATA (push, data);
    }
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static enum pipe_reset_status
@@ -551,6 +567,7 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    nvc0->base.kick_notify = nvc0_default_kick_notify;
    nvc0->base.pushbuf->rsvd_kick = 5;
    nvc0->base.flush_batch = nvc0_context_flush_batch;
+   nvc0->base.batch_lock = &screen->state_lock;
 
    {
       int64_t batch = debug_get_num_option("NOUVEAU_GALLIUM_DRAW_BATCH", 32);

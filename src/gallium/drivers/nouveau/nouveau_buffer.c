@@ -267,6 +267,9 @@ nouveau_transfer_write(struct nouveau_context *nv, struct nouveau_transfer *tx,
    if (buf->domain == NOUVEAU_BO_GART)
       NOUVEAU_DRV_STAT(nv->screen, buf_write_bytes_staging_sys, size);
 
+   if (nv->batch_lock)
+      simple_mtx_lock(nv->batch_lock);
+
    if (tx->bo)
       nv->copy_data(nv, buf->bo, buf->offset + base, buf->domain,
                     tx->bo, tx->offset + offset, NOUVEAU_BO_GART, size);
@@ -279,6 +282,9 @@ nouveau_transfer_write(struct nouveau_context *nv, struct nouveau_transfer *tx,
 
    nouveau_fence_ref(nv->fence, &buf->fence, nv->screen);
    nouveau_fence_ref(nv->fence, &buf->fence_wr, nv->screen);
+
+   if (nv->batch_lock)
+      simple_mtx_unlock(nv->batch_lock);
 }
 
 /* Does a CPU wait for the buffer's backing data to become reliably accessible
