@@ -141,7 +141,7 @@ nv50_default_kick_notify(struct nouveau_context *context)
    if (!_nouveau_fence_next(context))
       return false;
 
-   _nouveau_fence_update(context->screen, true);
+   _nouveau_fence_update(context->screen, context);
    nv50->state.flushed = true;
    return true;
 }
