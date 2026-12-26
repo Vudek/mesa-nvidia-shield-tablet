@@ -673,10 +673,19 @@ nvc0_clear_depth_stencil_internal(struct pipe_context *pipe,
 
    nvc0_batch_flush(nvc0);
 
-   if (!PUSH_SPACE(push, 32 + sf->depth))
+   if (!PUSH_SPACE(push, 33 + sf->depth))
       return;
 
    PUSH_REF1 (push, mt->base.bo, mt->base.domain | NOUVEAU_BO_WR);
+
+   /* The ZCULL region can belong to another depth buffer, or to this one before
+    * the clear. Another context can have turned it on, so don't check that.
+    */
+   if (nvc0->screen->zcull.ctxsw_size) {
+      nvc0_zcull_resource_written(nvc0, dst->texture);
+      IMMED_NVC0(push, NVC0_3D(ZCULL_REGION), 0x3f);
+      nvc0->state.zcull.id = 0;
+   }
 
    if (clear_flags & PIPE_CLEAR_DEPTH) {
       BEGIN_NVC0(push, NVC0_3D(CLEAR_DEPTH), 1);
@@ -801,10 +810,14 @@ void
 nvc0_zcull_resource_written(struct nvc0_context *nvc0,
                             struct pipe_resource *res)
 {
-   nv50_miptree(res)->zcull_id = 0;
+   if (!nvc0->screen->zcull.ctxsw_size)
+      return;
 
-   if (nvc0->screen->zcull.ctxsw_size && nvc0->framebuffer.zsbuf.texture == res)
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nv50_miptree(res)->zcull_id = 0;
+   if (nvc0->framebuffer.zsbuf.texture == res)
       nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 /* Splits the ZCULL RAM between the subregions like nil_zcull_new(). Returns
