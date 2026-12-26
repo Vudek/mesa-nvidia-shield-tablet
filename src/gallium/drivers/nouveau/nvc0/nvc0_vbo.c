@@ -1141,10 +1141,7 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    unsigned drawid = drawid_offset;
 
    /* dont wanna start trippin */
-   const bool single_context =
-      p_atomic_read(&nvc0->screen->base.base.num_contexts) == 1;
-   if (!single_context)
-      simple_mtx_lock(&nvc0->screen->state_lock);
+   simple_mtx_lock(&nvc0->screen->state_lock);
 
    /* NOTE: caller must ensure that (min_index + index_bias) is >= 0 */
    if (info->index_bounds_valid) {
@@ -1271,14 +1268,12 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          }
          nvc0->draw_batch_count++;
       }
-      if (!single_context)
-         simple_mtx_unlock(&nvc0->screen->state_lock);
+      simple_mtx_unlock(&nvc0->screen->state_lock);
       return;
    }
 
    PUSH_KICK(push);
-   if (!single_context)
-      simple_mtx_unlock(&nvc0->screen->state_lock);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0->base.kick_notify = nvc0_default_kick_notify;
 
