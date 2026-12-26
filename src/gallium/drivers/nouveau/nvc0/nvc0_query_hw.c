@@ -43,9 +43,13 @@ nvc0_hw_query_allocate(struct nvc0_context *nvc0, struct nvc0_query *q,
       if (hq->mm) {
          if (hq->state == NVC0_HW_QUERY_STATE_READY)
             nouveau_mm_free(hq->mm);
-         else
-            nouveau_fence_work(nvc0->base.fence,
-                               nouveau_mm_free_work, hq->mm);
+         else {
+            struct nouveau_fence *fence = NULL;
+
+            nouveau_fence_ref_current(&nvc0->base, &fence);
+            nouveau_fence_work(fence, nouveau_mm_free_work, hq->mm);
+            nouveau_fence_ref(NULL, &fence, nvc0->base.screen);
+         }
       }
    }
    if (size) {
