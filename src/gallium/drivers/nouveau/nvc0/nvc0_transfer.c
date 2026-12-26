@@ -242,6 +242,9 @@ nvc0_m2mf_push_linear(struct nouveau_context *nv,
    }
 
    nouveau_bufctx_reset(nvc0->bufctx, 0);
+
+   /* The destination can be a constant buffer that stays bound */
+   nvc0->cb_dirty = true;
 }
 
 void
@@ -282,6 +285,9 @@ nve4_p2mf_push_linear(struct nouveau_context *nv,
    }
 
    nouveau_bufctx_reset(nvc0->bufctx, 0);
+
+   /* The destination can be a constant buffer that stays bound */
+   nvc0->cb_dirty = true;
 }
 
 static void

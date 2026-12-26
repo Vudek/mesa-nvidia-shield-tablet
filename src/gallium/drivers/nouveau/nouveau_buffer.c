@@ -483,7 +483,8 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
    if (nv->flush_batch) {
       /* Most maps don't have to submit the draws before them:
        * - In GART, the CPU gets memory that they don't use, a staging buffer,
-       *   or waits for a fence, which submits them.
+       *   or waits for a fence, which submits them. Large and imported buffers
+       *   have no fence, so the kernel has to wait for them.
        * - In VRAM (which is what the L2 caches on Tegra), reads use the copy
        *   for the CPU, and writes go through the pushbuf or a staging buffer.
        *   The GPU waits for the draws when it switches to the copy.
@@ -503,6 +504,8 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
       /* The staging buffer of a copy can only be freed after the batch was
        * submitted, so don't collect large ones. */
       if (user ||
+          (buf->domain == NOUVEAU_BO_GART && !buf->mm &&
+           !(usage & PIPE_MAP_UNSYNCHRONIZED)) ||
           (buf->domain != NOUVEAU_BO_GART &&
            !(buf->domain == NOUVEAU_BO_VRAM && (cached || replaced) &&
              box->width <= NOUVEAU_BATCH_STAGING_MAX)))
