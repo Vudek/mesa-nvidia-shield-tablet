@@ -59,12 +59,10 @@ static void *
 lookup_shader_object(struct gl_context *ctx, GLuint name)
 {
    struct gl_shared_state *shared = ctx->Shared;
-   const bool lock_hash = shared->RefCount != 1;
    const unsigned slot = name & 63u;
    void *obj;
 
-   if (lock_hash)
-      _mesa_HashLockMutex(&shared->ShaderObjects);
+   _mesa_HashLockMutex(&shared->ShaderObjects);
 
    if (shared->ShaderObjectCache[slot].name == name &&
        shared->ShaderObjectCache[slot].obj) {
@@ -77,8 +75,7 @@ lookup_shader_object(struct gl_context *ctx, GLuint name)
       }
    }
 
-   if (lock_hash)
-      _mesa_HashUnlockMutex(&shared->ShaderObjects);
+   _mesa_HashUnlockMutex(&shared->ShaderObjects);
    return obj;
 }
 
