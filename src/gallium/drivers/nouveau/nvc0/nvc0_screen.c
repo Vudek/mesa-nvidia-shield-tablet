@@ -1167,8 +1167,19 @@ nvc0_screen_create(struct nouveau_device *dev)
    BEGIN_NVC0(push, NVC0_3D(WINDOW_OFFSET_X), 2);
    PUSH_DATA (push, 0);
    PUSH_DATA (push, 0);
-   BEGIN_NVC0(push, NVC0_3D(ZCULL_REGION), 1); /* deactivate ZCULL */
+   BEGIN_NVC0(push, NVC0_3D(ZCULL_REGION), 1); /* activated by depth clears */
    PUSH_DATA (push, 0x3f);
+   if (dev->chipset == 0xea) {
+      struct drm_nouveau_get_zcull_info *zcull = &screen->zcull;
+
+      /* Without context switching, others would overwrite the ZCULL RAM. */
+      if (drmCommandRead(screen->base.drm->fd, DRM_NOUVEAU_GET_ZCULL_INFO,
+                         zcull, sizeof(*zcull)) || !zcull->ctxsw_size)
+         memset(zcull, 0, sizeof(*zcull));
+      else
+         IMMED_NVC0(push, NVC0_3D(ZCULL_UNK1968),
+                    NVC0_3D_ZCULL_UNK1968_TESTS_ENABLE);
+   }
 
    BEGIN_NVC0(push, NVC0_3D(CLIP_RECTS_MODE), 1);
    PUSH_DATA (push, NVC0_3D_CLIP_RECTS_MODE_INSIDE_ANY);

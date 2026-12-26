@@ -227,6 +227,8 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
    }
    NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_copy_count, 1);
 
+   nvc0_zcull_resource_written(nvc0, dst);
+
    /* 0 and 1 are equal, only supporting 0/1, 2, 4 and 8 */
    assert((src->nr_samples | 1) == (dst->nr_samples | 1));
 
@@ -744,6 +746,156 @@ nvc0_clear_depth_stencil(struct pipe_context *pipe,
    nv50_surface_destroy(pipe, ps);
 }
 
+/*
+ * ZCULL keeps a low resolution copy of the depth buffer in on-chip RAM and
+ * rejects hidden tiles before rasterization. The copy must always match the
+ * depth buffer. Therefore it's only used after a clear of the whole depth
+ * buffer, until the framebuffer changes or something else writes to it.
+ */
+void
+nvc0_zcull_disable(struct nvc0_context *nvc0)
+{
+   if (nvc0->state.zcull) {
+      IMMED_NVC0(nvc0->base.pushbuf, NVC0_3D(ZCULL_REGION), 0x3f);
+      nvc0->state.zcull = false;
+   }
+}
+
+/* For writes to a resource that don't go through the bound framebuffer. */
+void
+nvc0_zcull_resource_written(struct nvc0_context *nvc0,
+                            struct pipe_resource *res)
+{
+   if (nvc0->screen->zcull.ctxsw_size && nvc0->framebuffer.zsbuf.texture == res)
+      nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
+}
+
+/* Splits the ZCULL RAM between the subregions like nil_zcull_new(). Returns
+ * the number of aliquots that are used.
+ */
+static unsigned
+nvc0_zcull_subregions(const struct drm_nouveau_get_zcull_info *info,
+                      unsigned per_subregion, uint32_t alloc[16],
+                      bool *adaptive)
+{
+   static const struct {
+      uint8_t format, factor;
+   } formats[] = {
+      { 0x8, 8 }, /* Z_4X8_2X2 */
+      { 0x5, 4 }, /* Z_8X8_4X2 */
+      { 0x2, 2 }, /* Z_16X16_4X2 */
+      { 0x0, 1 }, /* Z_16X16X2_4X4 */
+   };
+   unsigned left = info->aliquot_total;
+
+   *adaptive = false;
+   for (int i = info->subregion_count - 1; i >= 0; i--) {
+      unsigned format = 0xf /* NONE */, aliquots = 0;
+
+      for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
+         const unsigned size = DIV_ROUND_UP(formats[f].factor * per_subregion, 2);
+
+         if ((i + 1) * size <= left) {
+            format = formats[f].format;
+            aliquots = size;
+            break;
+         }
+      }
+      left -= aliquots;
+      alloc[i] = i | (aliquots << 8) | (format << 24);
+      *adaptive |= format != alloc[info->subregion_count - 1] >> 24;
+   }
+   return info->aliquot_total - left;
+}
+
+/* Sets up ZCULL for a clear of the whole depth buffer. The clear value must be
+ * set already.
+ */
+static void
+nvc0_zcull_clear(struct nvc0_context *nvc0)
+{
+   const struct drm_nouveau_get_zcull_info *info = &nvc0->screen->zcull;
+   const struct pipe_framebuffer_state *fb = &nvc0->framebuffer;
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+   unsigned width, height, per_subregion, aliquots, zformat;
+   uint32_t alloc[16];
+   bool adaptive;
+
+   if (!info->ctxsw_size || !fb->zsbuf.texture || nvc0->cond_query)
+      goto disable;
+
+   if (nv50_miptree(fb->zsbuf.texture)->ms_mode != NVC0_3D_MULTISAMPLE_MODE_MS1 ||
+       nv50_surface(nvc0->fb_zsbuf)->depth != 1)
+      goto disable;
+
+   /* nvc0_validate_fb() turns off the depth buffer in this case */
+   for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+      if (fb->cbufs[i].texture &&
+          !nouveau_bo_memtype(nv04_resource(fb->cbufs[i].texture)->bo))
+         goto disable;
+   }
+
+   switch (fb->zsbuf.format) {
+   case PIPE_FORMAT_Z16_UNORM:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_X8Z24_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+      zformat = 1; /* FP */
+      break;
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      zformat = 3; /* ZF32_1 */
+      break;
+   default:
+      goto disable;
+   }
+
+   assert(info->subregion_count && info->subregion_count <= ARRAY_SIZE(alloc));
+   width = util_align_npot(fb->width, info->subregion_width_align_pixels);
+   height = align(fb->height, info->subregion_height_align_pixels);
+   per_subregion =
+      DIV_ROUND_UP(DIV_ROUND_UP(width * height, info->pixel_squares_by_aliquots),
+                   info->subregion_count);
+   aliquots = nvc0_zcull_subregions(info, per_subregion, alloc, &adaptive);
+   if (!aliquots)
+      goto disable;
+
+   /* The same as in nvk_CmdBeginRendering(), without a buffer to store it */
+   IMMED_NVC0(push, NVC0_3D(ZCULL_REGION), 0);
+   BEGIN_NVC0(push, SUBC_3D(0x07e0), 6);
+   PUSH_DATA (push, aliquots << 16); /* REGION_LOCATION */
+   PUSH_DATA (push, aliquots); /* REGION_ALIQUOTS */
+   PUSH_DATA (push, 0); /* STORAGE */
+   PUSH_DATA (push, 0);
+   PUSH_DATA (push, 0);
+   PUSH_DATA (push, 0);
+   IMMED_NVC0(push, SUBC_3D(0x15c8), 0); /* REGION_FORMAT = Z_4X4 */
+   BEGIN_NVC0(push, NVC0_3D(ZCULL_WIDTH), 4);
+   PUSH_DATA (push, width);
+   PUSH_DATA (push, height);
+   PUSH_DATA (push, 1);
+   PUSH_DATA (push, 0);
+   BEGIN_NVC0(push, NVC0_3D(ZCULL_WINDOW_OFFSET_X), 2);
+   PUSH_DATA (push, 0);
+   PUSH_DATA (push, 0);
+   BEGIN_NVC0(push, SUBC_3D(0x02e8), 1); /* SUBREGION */
+   PUSH_DATA (push, 1 | (per_subregion * info->subregion_count) << 4);
+   IMMED_NVC0(push, SUBC_3D(0x0dd8), 0); /* CRITERION = never */
+   BEGIN_NVC0(push, SUBC_3D(0x0dbc), 1); /* DIR_FORMAT, always LESS */
+   PUSH_DATA (push, zformat << 16);
+   BEGIN_NIC0(push, SUBC_3D(0x02f8), info->subregion_count);
+   PUSH_DATAp(push, alloc, info->subregion_count); /* SUBREGION_ALLOCATION */
+   IMMED_NVC0(push, SUBC_3D(0x02fc), adaptive); /* ASSIGN_SUBREGIONS */
+   IMMED_NVC0(push, SUBC_3D(0x0370), 1); /* REPORT_TYPE = depth test */
+   IMMED_NVC0(push, SUBC_3D(0x12c8), 0x9); /* CLEAR_REGION, conservative */
+   nvc0->state.zcull = true;
+   return;
+
+disable:
+   nvc0_zcull_disable(nvc0);
+}
+
 void
 nvc0_clear(struct pipe_context *pipe, unsigned buffers,
            uint32_t color_clear_mask, uint8_t stencil_clear_mask,
@@ -794,6 +946,11 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
       BEGIN_NVC0(push, NVC0_3D(CLEAR_DEPTH), 1);
       PUSH_DATA (push, fui(depth));
       mode |= NVC0_3D_CLEAR_BUFFERS_Z;
+
+      if (scissor_state)
+         nvc0_zcull_disable(nvc0);
+      else
+         nvc0_zcull_clear(nvc0);
    }
 
    if (buffers & PIPE_CLEAR_STENCIL) {
@@ -1711,6 +1868,8 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    }
 
    nvc0_batch_flush(nvc0);
+
+   nvc0_zcull_resource_written(nvc0, info->dst.resource);
 
    if (util_format_is_depth_or_stencil(info->dst.resource->format)) {
       if (!(info->mask & PIPE_MASK_ZS))
