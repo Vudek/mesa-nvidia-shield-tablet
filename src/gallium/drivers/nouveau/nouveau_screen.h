@@ -70,6 +70,7 @@ struct nouveau_screen {
 
    bool has_svm;
    bool is_uma;
+   bool uma_private_vram; /* VRAM buffers are L2 cached system memory */
    bool disable_fences;
    void *svm_cutout;
    size_t svm_cutout_size;

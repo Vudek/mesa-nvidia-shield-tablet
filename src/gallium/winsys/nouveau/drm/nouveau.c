@@ -1400,6 +1400,12 @@ pushbuf_kref(struct nouveau_pushbuf *push, struct nouveau_bo *bo, uint32_t flags
       domains |= NOUVEAU_GEM_DOMAIN_VRAM;
    if (flags & NOUVEAU_BO_GART)
       domains |= NOUVEAU_GEM_DOMAIN_GART;
+   /* Without VRAM the kernel keeps these BOs in GART. Count them there, or
+    * pushbuf_kref_fits() never lets them fit and they would be missing from
+    * the submission: no fences and no CPU cache maintenance.
+    */
+   if (!dev->vram_size && (domains & NOUVEAU_GEM_DOMAIN_VRAM))
+      domains = (domains & ~NOUVEAU_GEM_DOMAIN_VRAM) | NOUVEAU_GEM_DOMAIN_GART;
    domains_wr = domains * !!(flags & NOUVEAU_BO_WR);
    domains_rd = domains * !!(flags & NOUVEAU_BO_RD);
 
