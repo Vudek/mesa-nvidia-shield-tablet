@@ -373,6 +373,7 @@ void nvc0_bufctx_fence(struct nvc0_context *, struct nouveau_bufctx *,
                        bool on_flush);
 MUST_CHECK bool nvc0_default_kick_notify(struct nouveau_context *);
 void nvc0_batch_flush(struct nvc0_context *);
+void nvc0_batch_flush_locked(struct nvc0_context *);
 bool nvc0_batch_prepare(struct nvc0_context *, bool batchable);
 void nvc0_batch_add(struct nvc0_context *);
 const void *nvc0_get_sample_locations(unsigned);
