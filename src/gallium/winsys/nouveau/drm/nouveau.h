@@ -186,6 +186,10 @@ int nouveau_bo_prime_handle_ref(struct nouveau_device *, int prime_fd, struct no
 void nouveau_bo_ref(struct nouveau_bo *, struct nouveau_bo **);
 int nouveau_bo_set_prime(struct nouveau_bo *, int *prime_fd);
 int nouveau_bo_wait(struct nouveau_bo *, uint32_t access, struct nouveau_client *);
+bool nouveau_bo_wait_begin(struct nouveau_bo *, uint32_t access,
+                           struct nouveau_client *, uint32_t *writes);
+int nouveau_bo_wait_idle(struct nouveau_bo *, uint32_t access);
+void nouveau_bo_wait_end(struct nouveau_bo *, uint32_t writes);
 int nouveau_bo_wrap(struct nouveau_device *, uint32_t handle, struct nouveau_bo **);
 
 int nouveau_bufctx_new(struct nouveau_client *, int bins, struct nouveau_bufctx **);
