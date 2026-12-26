@@ -595,7 +595,7 @@ nvc0_prim_gl(unsigned prim)
 static bool
 nvc0_draw_vbo_kick_notify(struct nouveau_context *context)
 {
-   _nouveau_fence_update(context->screen, true);
+   _nouveau_fence_update(context->screen, context);
    return true;
 }
 
@@ -1254,7 +1254,6 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    }
 
    PUSH_KICK(push);
-   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0->base.kick_notify = nvc0_default_kick_notify;
 
@@ -1265,4 +1264,5 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
