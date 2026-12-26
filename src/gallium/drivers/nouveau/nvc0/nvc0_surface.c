@@ -358,6 +358,8 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
       nvc0_resource_fence(nvc0, res, NOUVEAU_BO_WR);
    }
 
+   nvc0_set_rt_compression(nvc0, 0, res->bo);
+
    if (!render_condition_enabled)
       IMMED_NVC0(push, NVC0_3D(COND_MODE), NVC0_3D_COND_MODE_ALWAYS);
 
@@ -627,6 +629,7 @@ nvc0_clear_buffer(struct pipe_context *pipe,
    PUSH_DATA (push, 1);
    PUSH_DATA (push, 0);
    PUSH_DATA (push, 0);
+   nvc0_set_rt_compression(nvc0, 0, buf->bo);
 
    IMMED_NVC0(push, NVC0_3D(ZETA_ENABLE), 0);
    IMMED_NVC0(push, NVC0_3D(MULTISAMPLE_MODE), 0);

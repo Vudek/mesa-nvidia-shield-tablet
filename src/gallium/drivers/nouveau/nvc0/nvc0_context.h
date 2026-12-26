@@ -403,6 +403,7 @@ void nvc0_layer_validate(struct nvc0_context *);
 extern void nvc0_init_state_functions(struct nvc0_context *);
 
 /* nvc0_state_validate.c */
+void nvc0_set_rt_compression(struct nvc0_context *, unsigned rt, struct nouveau_bo *);
 struct nvc0_state_validate {
    void (*func)(struct nvc0_context *);
    uint32_t states;

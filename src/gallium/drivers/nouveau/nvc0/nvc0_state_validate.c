@@ -140,6 +140,18 @@ validate_sample_locations(struct nvc0_context *nvc0)
       nvc0_validate_sample_locations(nvc0, ms);
 }
 
+/* The ROPs only compress render targets that have it enabled. */
+void
+nvc0_set_rt_compression(struct nvc0_context *nvc0, unsigned rt,
+                        struct nouveau_bo *bo)
+{
+   if (nvc0->screen->base.device->chipset == 0xea) {
+      const uint32_t kind = nouveau_bo_memtype(bo);
+      IMMED_NVC0(nvc0->base.pushbuf, NVC0_3D(RT_COMP_ENABLE(rt)),
+                 kind >= 0xd8 && kind <= 0xe5);
+   }
+}
+
 static void
 nvc0_validate_fb(struct nvc0_context *nvc0)
 {
@@ -207,6 +219,8 @@ nvc0_validate_fb(struct nvc0_context *nvc0)
 
          cbuf_is_linear = true;
       }
+
+      nvc0_set_rt_compression(nvc0, i, bo);
 
       if (res->status & NOUVEAU_BUFFER_STATUS_GPU_READING)
          serialize = true;
