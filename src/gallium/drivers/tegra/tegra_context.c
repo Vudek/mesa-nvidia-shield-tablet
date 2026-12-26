@@ -163,7 +163,8 @@ tegra_get_query_result_resource(struct pipe_context *pcontext,
    struct tegra_context *context = to_tegra_context(pcontext);
 
    context->gpu->get_query_result_resource(context->gpu, query, flags,
-                                           result_type, index, resource,
+                                           result_type, index,
+                                           tegra_resource_unwrap(resource),
                                            offset);
 }
 
@@ -513,6 +514,7 @@ tegra_set_framebuffer_state(struct pipe_context *pcontext,
    if (unwrapped.zsbuf.texture)
       unwrapped.zsbuf.texture =
          tegra_resource_unwrap(unwrapped.zsbuf.texture);
+   unwrapped.resolve = tegra_resource_unwrap(unwrapped.resolve);
 
    context->gpu->set_framebuffer_state(context->gpu, &unwrapped);
 }
@@ -567,22 +569,17 @@ tegra_set_sampler_views(struct pipe_context *pcontext, mesa_shader_stage shader,
 {
    struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
    struct tegra_context *context = to_tegra_context(pcontext);
-   struct tegra_sampler_view *view;
    unsigned i;
 
-   for (i = 0; i < num_views; i++) {
-      /* adjust private reference count */
-      view = to_tegra_sampler_view(pviews[i]);
-      if (view) {
-         view->refcount--;
-         if (!view->refcount) {
-            view->refcount = 100000000;
-            p_atomic_add(&view->gpu->reference.count, view->refcount);
-         }
-      }
-
+   /*
+    * The GPU driver takes its own references to the views it binds, so the
+    * private reference count must not be touched here: handing one of its
+    * references over to the GPU driver on every bind (as for the old
+    * take_ownership interface) leaked a reference per bind, and with it the
+    * view and its texture.
+    */
+   for (i = 0; i < num_views; i++)
       views[i] = tegra_sampler_view_unwrap(pviews[i]);
-   }
 
    context->gpu->set_sampler_views(context->gpu, shader, start_slot,
                                    num_views, unbind_num_trailing_slots,
@@ -616,6 +613,19 @@ tegra_set_shader_buffers(struct pipe_context *pcontext, mesa_shader_stage shader
                          unsigned writable_bitmask)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_shader_buffer buf[PIPE_MAX_SHADER_BUFFERS];
+   unsigned i;
+
+   /* the GPU driver must see its own resources, not tegra wrappers */
+   if (count && buffers) {
+      assert(count <= PIPE_MAX_SHADER_BUFFERS);
+      memcpy(buf, buffers, count * sizeof(*buffers));
+
+      for (i = 0; i < count; i++)
+         buf[i].buffer = tegra_resource_unwrap(buf[i].buffer);
+
+      buffers = buf;
+   }
 
    context->gpu->set_shader_buffers(context->gpu, shader, start, count,
                                     buffers, writable_bitmask);
@@ -628,6 +638,18 @@ tegra_set_shader_images(struct pipe_context *pcontext, mesa_shader_stage shader,
                         const struct pipe_image_view *images)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_image_view img[PIPE_MAX_SHADER_IMAGES];
+   unsigned i;
+
+   if (count && images) {
+      assert(count <= PIPE_MAX_SHADER_IMAGES);
+      memcpy(img, images, count * sizeof(*images));
+
+      for (i = 0; i < count; i++)
+         img[i].resource = tegra_resource_unwrap(img[i].resource);
+
+      images = img;
+   }
 
    context->gpu->set_shader_images(context->gpu, shader, start, count,
                                    unbind_num_trailing_slots, images);
@@ -738,7 +760,9 @@ tegra_clear(struct pipe_context *pcontext, unsigned buffers,
 {
    struct tegra_context *context = to_tegra_context(pcontext);
 
-   context->gpu->clear(context->gpu, buffers, color_clear_mask, stencil_clear_mask, NULL, color, depth, stencil);
+   context->gpu->clear(context->gpu, buffers, color_clear_mask,
+                       stencil_clear_mask, scissor_state, color, depth,
+                       stencil);
 }
 
 static void
@@ -1157,7 +1181,9 @@ tegra_create_texture_handle(struct pipe_context *pcontext,
 {
    struct tegra_context *context = to_tegra_context(pcontext);
 
-   return context->gpu->create_texture_handle(context->gpu, view, state);
+   return context->gpu->create_texture_handle(context->gpu,
+                                              tegra_sampler_view_unwrap(view),
+                                              state);
 }
 
 static void tegra_delete_texture_handle(struct pipe_context *pcontext,
@@ -1180,8 +1206,11 @@ static uint64_t tegra_create_image_handle(struct pipe_context *pcontext,
                                           const struct pipe_image_view *image)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_image_view gpu = *image;
 
-   return context->gpu->create_image_handle(context->gpu, image);
+   gpu.resource = tegra_resource_unwrap(image->resource);
+
+   return context->gpu->create_image_handle(context->gpu, &gpu);
 }
 
 static void tegra_delete_image_handle(struct pipe_context *pcontext,
@@ -1251,7 +1280,8 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.render_condition = tegra_render_condition;
 
    context->base.create_query = tegra_create_query;
-   context->base.create_batch_query = tegra_create_batch_query;
+   if (context->gpu->create_batch_query)
+      context->base.create_batch_query = tegra_create_batch_query;
    context->base.destroy_query = tegra_destroy_query;
    context->base.begin_query = tegra_begin_query;
    context->base.end_query = tegra_end_query;
@@ -1371,8 +1401,10 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.invalidate_resource = tegra_invalidate_resource;
 
    context->base.get_device_reset_status = tegra_get_device_reset_status;
-   context->base.set_device_reset_callback = tegra_set_device_reset_callback;
-   context->base.dump_debug_state = tegra_dump_debug_state;
+   if (context->gpu->set_device_reset_callback)
+      context->base.set_device_reset_callback = tegra_set_device_reset_callback;
+   if (context->gpu->dump_debug_state)
+      context->base.dump_debug_state = tegra_dump_debug_state;
    context->base.emit_string_marker = tegra_emit_string_marker;
 
    context->base.generate_mipmap = tegra_generate_mipmap;
