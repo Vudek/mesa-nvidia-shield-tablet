@@ -322,19 +322,16 @@ nouveau_object_mclass(struct nouveau_object *obj, const struct nouveau_mclass *m
 #define NOUVEAU_BO_HASH_BITS 8
 #define NOUVEAU_BO_HASH_SIZE (1u << NOUVEAU_BO_HASH_BITS)
 
-/* Released BOs, oldest first. See nouveau_bo_cache_add(). */
-struct nouveau_bo_cache {
-   struct list_head list;
-   unsigned count;
-   uint64_t bytes;
-};
-
 struct nouveau_device_priv {
    struct nouveau_device base;
    simple_mtx_t lock;
    struct list_head bo_hash[NOUVEAU_BO_HASH_SIZE];
-   struct nouveau_bo_cache idle_cache;   /* our own BOs that were never shared */
-   struct nouveau_bo_cache import_cache; /* dma-bufs of others */
+   /* Released BOs, oldest first. See nouveau_bo_cacheable(). */
+   struct {
+      struct list_head list;
+      unsigned count;
+      uint64_t bytes;
+   } cache;
    int gart_limit_percent;
    int vram_limit_percent;
 };
@@ -494,8 +491,7 @@ nouveau_device_new(struct nouveau_object *parent, struct nouveau_device **pdev)
    simple_mtx_init(&nvdev->lock, mtx_plain);
    for (unsigned i = 0; i < NOUVEAU_BO_HASH_SIZE; i++)
       list_inithead(&nvdev->bo_hash[i]);
-   list_inithead(&nvdev->idle_cache.list);
-   list_inithead(&nvdev->import_cache.list);
+   list_inithead(&nvdev->cache.list);
 done:
    if (ret)
       nouveau_device_del(pdev);
@@ -595,7 +591,7 @@ struct nouveau_bo_priv {
    uint32_t new_flags;
    uint32_t new_align;
    uint64_t new_size;
-   /* when it was put into a nouveau_bo_cache */
+   /* when it was put into the cache of released BOs */
    int64_t cached_at;
 
    /* Last client/pushbuf kref assignment for fast repeated references. */
@@ -618,6 +614,7 @@ nouveau_bo_free(struct nouveau_bo_priv *nvbo)
    free(nvbo);
 }
 
+/* For our own BOs and the imports together */
 #define NOUVEAU_BO_CACHE_MAX_COUNT 64
 #define NOUVEAU_BO_CACHE_MAX_BYTES (64ull << 20)
 #define NOUVEAU_BO_CACHE_MAX_AGE_US 1000000
@@ -625,7 +622,8 @@ nouveau_bo_free(struct nouveau_bo_priv *nvbo)
 /* Video players and toolkits release and create the same textures and dma-buf
  * imports again for each frame. On SoCs the kernel clears the pages of a new
  * BO, does the CPU cache maintenance for them and changes the GPU's page
- * tables, so it's worth it to keep released BOs for a moment.
+ * tables, so it's worth it to keep released BOs for a moment: our own ones that
+ * were never shared, and dma-bufs of others.
  */
 static bool
 nouveau_bo_cacheable(struct nouveau_bo_priv *nvbo)
@@ -635,32 +633,32 @@ nouveau_bo_cacheable(struct nouveau_bo_priv *nvbo)
 }
 
 static void
-nouveau_bo_cache_remove(struct nouveau_bo_cache *cache,
+nouveau_bo_cache_remove(struct nouveau_device_priv *nvdev,
                         struct nouveau_bo_priv *nvbo)
 {
    list_del(&nvbo->head);
    nvbo->head.next = nvbo->head.prev = NULL;
-   cache->count--;
-   cache->bytes -= nvbo->base.size;
+   nvdev->cache.count--;
+   nvdev->cache.bytes -= nvbo->base.size;
 }
 
 /* Free what is over the limits, or everything if max_count is 0 */
 static void
-nouveau_bo_cache_trim(struct nouveau_device_priv *nvdev,
-                      struct nouveau_bo_cache *cache, unsigned max_count,
+nouveau_bo_cache_trim(struct nouveau_device_priv *nvdev, unsigned max_count,
                       int64_t now)
 {
    struct nouveau_drm *drm = nouveau_drm(&nvdev->base.object);
 
    simple_mtx_assert_locked(&nvdev->lock);
 
-   list_for_each_entry_safe(struct nouveau_bo_priv, nvbo, &cache->list, head) {
-      if (cache->count <= max_count &&
-          cache->bytes <= NOUVEAU_BO_CACHE_MAX_BYTES &&
+   list_for_each_entry_safe(struct nouveau_bo_priv, nvbo, &nvdev->cache.list,
+                            head) {
+      if (nvdev->cache.count <= max_count &&
+          nvdev->cache.bytes <= NOUVEAU_BO_CACHE_MAX_BYTES &&
           now - nvbo->cached_at < NOUVEAU_BO_CACHE_MAX_AGE_US)
          break;
 
-      nouveau_bo_cache_remove(cache, nvbo);
+      nouveau_bo_cache_remove(nvdev, nvbo);
       drmCloseBufferHandle(drm->fd, nvbo->base.handle);
       nouveau_bo_free(nvbo);
    }
@@ -668,32 +666,26 @@ nouveau_bo_cache_trim(struct nouveau_device_priv *nvdev,
 
 static void
 nouveau_bo_cache_add(struct nouveau_device_priv *nvdev,
-                     struct nouveau_bo_cache *cache,
                      struct nouveau_bo_priv *nvbo)
 {
    simple_mtx_assert_locked(&nvdev->lock);
 
    nvbo->cached_at = os_time_get();
-   list_addtail(&nvbo->head, &cache->list);
-   cache->count++;
-   cache->bytes += nvbo->base.size;
-   nouveau_bo_cache_trim(nvdev, cache, NOUVEAU_BO_CACHE_MAX_COUNT,
-                         nvbo->cached_at);
+   list_addtail(&nvbo->head, &nvdev->cache.list);
+   nvdev->cache.count++;
+   nvdev->cache.bytes += nvbo->base.size;
+   nouveau_bo_cache_trim(nvdev, NOUVEAU_BO_CACHE_MAX_COUNT, nvbo->cached_at);
 }
 
 static void
 nouveau_bo_cache_expire(struct nouveau_device_priv *nvdev)
 {
-   if (!p_atomic_read(&nvdev->idle_cache.count) &&
-       !p_atomic_read(&nvdev->import_cache.count))
+   if (!p_atomic_read(&nvdev->cache.count))
       return;
 
    int64_t now = os_time_get();
    simple_mtx_lock(&nvdev->lock);
-   nouveau_bo_cache_trim(nvdev, &nvdev->idle_cache,
-                         NOUVEAU_BO_CACHE_MAX_COUNT, now);
-   nouveau_bo_cache_trim(nvdev, &nvdev->import_cache,
-                         NOUVEAU_BO_CACHE_MAX_COUNT, now);
+   nouveau_bo_cache_trim(nvdev, NOUVEAU_BO_CACHE_MAX_COUNT, now);
    simple_mtx_unlock(&nvdev->lock);
 }
 
@@ -701,13 +693,11 @@ nouveau_bo_cache_expire(struct nouveau_device_priv *nvdev)
 static bool
 nouveau_bo_cache_flush(struct nouveau_device_priv *nvdev)
 {
-   if (!p_atomic_read(&nvdev->idle_cache.count) &&
-       !p_atomic_read(&nvdev->import_cache.count))
+   if (!p_atomic_read(&nvdev->cache.count))
       return false;
 
    simple_mtx_lock(&nvdev->lock);
-   nouveau_bo_cache_trim(nvdev, &nvdev->idle_cache, 0, 0);
-   nouveau_bo_cache_trim(nvdev, &nvdev->import_cache, 0, 0);
+   nouveau_bo_cache_trim(nvdev, 0, 0);
    simple_mtx_unlock(&nvdev->lock);
    return true;
 }
@@ -718,19 +708,18 @@ nouveau_bo_cache_get_idle(struct nouveau_device_priv *nvdev, uint32_t flags,
                           uint32_t align, uint64_t size,
                           const union nouveau_bo_config *config)
 {
-   struct nouveau_bo_cache *cache = &nvdev->idle_cache;
    struct nouveau_drm *drm = nouveau_drm(&nvdev->base.object);
    const uint32_t memtype = config ? config->nvc0.memtype : 0;
    const uint32_t tile_mode = config ? config->nvc0.tile_mode : 0;
    struct nouveau_bo_priv *found = NULL;
 
-   if (!p_atomic_read(&cache->count))
+   if (!p_atomic_read(&nvdev->cache.count))
       return NULL;
 
    simple_mtx_lock(&nvdev->lock);
-   list_for_each_entry(struct nouveau_bo_priv, nvbo, &cache->list, head) {
-      if (nvbo->new_size != size || nvbo->new_flags != flags ||
-          nvbo->new_align != align ||
+   list_for_each_entry(struct nouveau_bo_priv, nvbo, &nvdev->cache.list, head) {
+      if (nvbo->imported || nvbo->new_size != size ||
+          nvbo->new_flags != flags || nvbo->new_align != align ||
           nvbo->base.config.nvc0.memtype != memtype ||
           nvbo->base.config.nvc0.tile_mode != tile_mode)
          continue;
@@ -742,7 +731,7 @@ nouveau_bo_cache_get_idle(struct nouveau_device_priv *nvdev, uint32_t flags,
       };
       if (drmCommandWrite(drm->fd, DRM_NOUVEAU_GEM_CPU_PREP, &req,
                           sizeof(req)) == 0) {
-         nouveau_bo_cache_remove(cache, nvbo);
+         nouveau_bo_cache_remove(nvdev, nvbo);
          nvbo->access = 0;
          p_atomic_set(&nvbo->refcnt, 1);
          found = nvbo;
@@ -840,10 +829,10 @@ nouveau_bo_wrap_locked(struct nouveau_device *dev, uint32_t handle,
       return ret;
 
    nvbo = NULL;
-   list_for_each_entry(struct nouveau_bo_priv, cached,
-                       &nvdev->import_cache.list, head) {
+   list_for_each_entry(struct nouveau_bo_priv, cached, &nvdev->cache.list,
+                       head) {
       if (cached->base.handle == handle) {
-         nouveau_bo_cache_remove(&nvdev->import_cache, cached);
+         nouveau_bo_cache_remove(nvdev, cached);
          nvbo = cached;
          break;
       }
@@ -954,7 +943,7 @@ nouveau_bo_del(struct nouveau_bo *bo)
       if (p_atomic_read(&nvbo->refcnt) == 0) {
          list_del(&nvbo->head);
          if (nvbo->imported && nouveau_bo_cacheable(nvbo)) {
-            nouveau_bo_cache_add(nvdev, &nvdev->import_cache, nvbo);
+            nouveau_bo_cache_add(nvdev, nvbo);
             simple_mtx_unlock(&nvdev->lock);
             return;
          }
@@ -963,7 +952,7 @@ nouveau_bo_del(struct nouveau_bo *bo)
       simple_mtx_unlock(&nvdev->lock);
    } else if (nouveau_bo_cacheable(nvbo)) {
       simple_mtx_lock(&nvdev->lock);
-      nouveau_bo_cache_add(nvdev, &nvdev->idle_cache, nvbo);
+      nouveau_bo_cache_add(nvdev, nvbo);
       simple_mtx_unlock(&nvdev->lock);
       return;
    } else {
