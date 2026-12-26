@@ -183,6 +183,41 @@ nvc0_batch_flush(struct nvc0_context *nvc0)
    nvc0_batch_finish(nvc0, false);
 }
 
+/* Call this before recording a draw or clear. Submits the open batch if it's
+ * full or if the operation can't be added to it. Returns whether the operation
+ * continues an open batch.
+ */
+bool
+nvc0_batch_prepare(struct nvc0_context *nvc0, bool batchable)
+{
+   if (nvc0->draw_batch_active && nvc0->draw_batch_fence &&
+       nvc0->base.fence != nvc0->draw_batch_fence) {
+      /* A mid-batch wait/kick advanced the context fence; resource fences
+       * from the first part must be refreshed before more draws reuse them. */
+      nvc0->state.flushed = true;
+      nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
+                        nvc0->base.screen);
+   }
+
+   if (nvc0->draw_batch_active &&
+       (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit))
+      nvc0_batch_flush(nvc0);
+
+   return nvc0->draw_batch_active;
+}
+
+/* Leaves the recorded draw or clear in the batch instead of submitting it. */
+void
+nvc0_batch_add(struct nvc0_context *nvc0)
+{
+   if (!nvc0->draw_batch_active) {
+      nvc0->draw_batch_active = true;
+      nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
+                        nvc0->base.screen);
+   }
+   nvc0->draw_batch_count++;
+}
+
 static void
 nvc0_context_flush_batch(struct nouveau_context *nv)
 {
