@@ -461,8 +461,10 @@ nvc0_destroy(struct pipe_context *pipe)
    /* Unset bufctx, we don't want to revalidate any resources after the flush.
     * Other contexts will always set their bufctx again on action calls.
     */
+   simple_mtx_lock(&nvc0->screen->state_lock);
    nouveau_pushbuf_bufctx(nvc0->base.pushbuf, NULL);
    PUSH_KICK(nvc0->base.pushbuf);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0_context_unreference_resources(nvc0);
    nvc0_blitctx_destroy(nvc0);
@@ -527,7 +529,7 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
       for (i = 0; i < nvc0->framebuffer.nr_cbufs; ++i) {
          if (nvc0->framebuffer.cbufs[i].texture == res) {
             nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
-            nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_FB);
+            nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_FB);
             if (!--ref)
                return ref;
          }
@@ -536,7 +538,7 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
    if (res->bind & PIPE_BIND_DEPTH_STENCIL) {
       if (nvc0->framebuffer.zsbuf.texture == res) {
          nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
-         nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_FB);
+         nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_FB);
          if (!--ref)
             return ref;
       }
@@ -546,7 +548,7 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
       for (i = 0; i < nvc0->num_vtxbufs; ++i) {
          if (nvc0->vtxbuf[i].buffer.resource == res) {
             nvc0->dirty_3d |= NVC0_NEW_3D_ARRAYS;
-            nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
+            nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
             if (!--ref)
                return ref;
          }
@@ -559,10 +561,10 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
                nvc0->textures_dirty[s] |= 1 << i;
                if (unlikely(s == 5)) {
                   nvc0->dirty_cp |= NVC0_NEW_CP_TEXTURES;
-                  nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_TEX(i));
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_TEX(i));
                } else {
                   nvc0->dirty_3d |= NVC0_NEW_3D_TEXTURES;
-                  nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEX(s, i));
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_TEX(s, i));
                }
                if (!--ref)
                   return ref;
@@ -579,10 +581,10 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
                nvc0->constbuf_dirty[s] |= 1 << i;
                if (unlikely(s == 5)) {
                   nvc0->dirty_cp |= NVC0_NEW_CP_CONSTBUF;
-                  nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_CB(i));
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_CB(i));
                } else {
                   nvc0->dirty_3d |= NVC0_NEW_3D_CONSTBUF;
-                  nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_CB(s, i));
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_CB(s, i));
                }
                if (!--ref)
                   return ref;
@@ -596,10 +598,10 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
                nvc0->buffers_dirty[s] |= 1 << i;
                if (unlikely(s == 5)) {
                   nvc0->dirty_cp |= NVC0_NEW_CP_BUFFERS;
-                  nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_BUF);
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_BUF);
                } else {
                   nvc0->dirty_3d |= NVC0_NEW_3D_BUFFERS;
-                  nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BUF);
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_BUF);
                }
                if (!--ref)
                   return ref;
@@ -613,10 +615,10 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
                nvc0->images_dirty[s] |= 1 << i;
                if (unlikely(s == 5)) {
                   nvc0->dirty_cp |= NVC0_NEW_CP_SURFACES;
-                  nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_SUF);
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_SUF);
                } else {
                   nvc0->dirty_3d |= NVC0_NEW_3D_SURFACES;
-                  nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_SUF);
+                  nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_SUF);
                }
             }
             if (!--ref)

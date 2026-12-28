@@ -44,4 +44,9 @@ nvc0_query(struct pipe_query *pipe)
 
 void nvc0_init_query_functions(struct nvc0_context *);
 
+/* The batch has to be flushed, or not contain anything that depends on it. */
+void
+nvc0_render_condition_locked(struct nvc0_context *, struct pipe_query *,
+                             bool condition, enum pipe_render_cond_flag mode);
+
 #endif

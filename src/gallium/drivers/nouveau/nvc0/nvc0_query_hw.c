@@ -340,13 +340,7 @@ nvc0_hw_get_query_result(struct nvc0_context *nvc0, struct nvc0_query *q,
        * silly apps that spin on GL_QUERY_RESULT_AVAILABLE. Later draws can stay
        * in the batch.
        */
-      if (hq->fence->state < NOUVEAU_FENCE_STATE_FLUSHED) {
-         /* glDrawTransformFeedback gets here with state_lock, without a batch */
-         if (nvc0->draw_batch_active)
-            nouveau_fence_submit(hq->fence);
-         else
-            PUSH_KICK(nvc0->base.pushbuf);
-      }
+      nouveau_fence_submit(hq->fence);
       if (!wait)
          return false;
       /* Don't wait for the BO. Later queries can use it in the open batch. */

@@ -238,9 +238,12 @@ nouveau_transfer_staging(struct nouveau_context *nv,
 /* Copies data from the resource into the transfer's temporary GART
  * buffer. Also updates buf->data if present.
  *
- * Maybe just migrate to GART right away if we actually need to do this. */
+ * Maybe just migrate to GART right away if we actually need to do this.
+ *
+ * locked is whether the caller holds batch_lock, like draws do. */
 static bool
-nouveau_transfer_read(struct nouveau_context *nv, struct nouveau_transfer *tx)
+nouveau_transfer_read(struct nouveau_context *nv, struct nouveau_transfer *tx,
+                      bool locked)
 {
    struct nv04_resource *buf = nv04_resource(tx->base.resource);
    const unsigned base = tx->base.box.x;
@@ -248,8 +251,17 @@ nouveau_transfer_read(struct nouveau_context *nv, struct nouveau_transfer *tx)
 
    NOUVEAU_DRV_STAT(nv->screen, buf_read_bytes_staging_vid, size);
 
+   if (nv->batch_lock && !locked)
+      simple_mtx_lock(nv->batch_lock);
+
    nv->copy_data(nv, tx->bo, tx->offset, NOUVEAU_BO_GART,
                  buf->bo, buf->offset + base, buf->domain, size);
+
+   if (nv->batch_lock && !locked) {
+      /* Otherwise the wait below would submit this, without the lock. */
+      PUSH_KICK(nv->pushbuf);
+      simple_mtx_unlock(nv->batch_lock);
+   }
 
    if (BO_WAIT(nv->screen, tx->bo, NOUVEAU_BO_RD, nv->client))
       return false;
@@ -400,7 +412,8 @@ nouveau_buffer_transfer_del(struct nouveau_context *nv,
 
 /* Creates a cache in system memory of the buffer data. */
 static bool
-nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
+nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf,
+                     bool locked)
 {
    struct nouveau_transfer tx;
    bool ret;
@@ -422,7 +435,7 @@ nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
    if (!nouveau_transfer_staging(nv, &tx, false, NOUVEAU_TRANSFER_READBACK))
       return false;
 
-   ret = nouveau_transfer_read(nv, &tx);
+   ret = nouveau_transfer_read(nv, &tx, locked);
    if (ret) {
       buf->status &= ~NOUVEAU_BUFFER_STATUS_DIRTY;
       memcpy(buf->data, tx.map, buf->base.width0);
@@ -562,7 +575,7 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
             }
             nouveau_transfer_staging(nv, tx, false,
                                      NOUVEAU_TRANSFER_READBACK);
-            nouveau_transfer_read(nv, tx);
+            nouveau_transfer_read(nv, tx, false);
          } else {
             /* The buffer is currently idle. Create a staging area for writes,
              * and make sure that the cached data is up-to-date. */
@@ -572,7 +585,7 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
                                         NOUVEAU_TRANSFER_READBACK :
                                         NOUVEAU_TRANSFER_UPLOAD);
             if (!buf->data)
-               nouveau_buffer_cache(nv, buf);
+               nouveau_buffer_cache(nv, buf, false);
          }
       }
       return buf->data ? (buf->data + box->x) : tx->map;
@@ -795,7 +808,7 @@ nouveau_resource_map_offset(struct nouveau_context *nv,
 
    if (res->domain == NOUVEAU_BO_VRAM) {
       if (!res->data || (res->status & NOUVEAU_BUFFER_STATUS_GPU_WRITING))
-         nouveau_buffer_cache(nv, res);
+         nouveau_buffer_cache(nv, res, true);
    }
    if (res->domain != NOUVEAU_BO_GART)
       return res->data + offset;
@@ -899,7 +912,7 @@ nouveau_buffer_create(struct pipe_screen *pscreen,
       goto fail;
 
    if (buffer->domain == NOUVEAU_BO_VRAM && screen->hint_buf_keep_sysmem_copy)
-      nouveau_buffer_cache(NULL, buffer);
+      nouveau_buffer_cache(NULL, buffer, false);
 
    NOUVEAU_DRV_STAT(screen, buf_obj_current_count, 1);
 

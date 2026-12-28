@@ -644,6 +644,8 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
          unsigned base = tx->rect[0].base;
          unsigned z = tx->rect[0].z;
          unsigned i;
+
+         simple_mtx_lock(&nvc0->screen->state_lock);
          for (i = 0; i < tx->nlayers; ++i) {
             nvc0->m2mf_copy_rect(nvc0, &tx->rect[1], &tx->rect[0],
                                  tx->nblocksx, tx->nblocksy);
@@ -653,6 +655,10 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
                tx->rect[0].base += mt->layer_stride;
             tx->rect[1].base += size;
          }
+         /* Otherwise the wait below would submit this, without the lock. */
+         PUSH_KICK(nvc0->base.pushbuf);
+         simple_mtx_unlock(&nvc0->screen->state_lock);
+
          tx->rect[0].z = z;
          tx->rect[0].base = base;
          tx->rect[1].base = tx->stage_offset;

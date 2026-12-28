@@ -792,7 +792,9 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    struct nouveau_bo *desc_bo;
    int ret;
 
-   nvc0_batch_flush(nvc0);
+   /* The descriptor and the buffer lists need the lock as well. */
+   simple_mtx_lock(&screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
 
    desc = nve4_compute_alloc_launch_desc(&nvc0->base, &desc_bo, &desc_gpuaddr);
    if (!desc) {
@@ -812,10 +814,9 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
                         resident->flags);
    }
 
-   simple_mtx_lock(&screen->state_lock);
    ret = !nve4_state_validate_cp(nvc0, ~0);
    if (ret)
-      goto out_unlock;
+      goto out_kick;
 
    if (nvc0->screen->compute->oclass >= GV100_COMPUTE_CLASS)
       gv100_compute_setup_launch_desc(nvc0, desc, info);
@@ -886,9 +887,8 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    nvc0_update_compute_invocations_counter(nvc0, info);
 
-out_unlock:
+out_kick:
    PUSH_KICK(push);
-   simple_mtx_unlock(&screen->state_lock);
 
 out:
    if (ret)
@@ -896,6 +896,7 @@ out:
    nouveau_scratch_done(&nvc0->base);
    nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_DESC);
    nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_BINDLESS);
+   simple_mtx_unlock(&screen->state_lock);
 }
 
 

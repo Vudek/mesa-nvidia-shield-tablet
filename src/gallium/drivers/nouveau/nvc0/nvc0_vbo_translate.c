@@ -6,6 +6,7 @@
 #include "translate/translate.h"
 
 #include "nvc0/nvc0_context.h"
+#include "nvc0/nvc0_query_hw.h"
 #include "nvc0/nvc0_query.h"
 #include "nvc0/nvc0_resource.h"
 
@@ -609,7 +610,10 @@ nvc0_push_vbo(struct nvc0_context *nvc0, const struct pipe_draw_info *info,
          struct nvc0_query *q;
          targ = nvc0_so_target(indirect->count_from_stream_output);
          q = nvc0_query(targ->pq);
-         /* These draws aren't batched, and state_lock is already held */
+         /* These draws aren't batched. state_lock is held, so submit the query
+          * here instead of in get_query_result(), which would lock again. */
+         if (nvc0_hw_query(q)->fence->state < NOUVEAU_FENCE_STATE_FLUSHED)
+            PUSH_KICK(nvc0->base.pushbuf);
          q->funcs->get_query_result(nvc0, q, true, (void *)&vert_count);
          vert_count /= targ->stride;
       }
