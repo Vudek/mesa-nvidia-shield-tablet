@@ -1,6 +1,8 @@
 #ifndef __NVC0_SCREEN_H__
 #define __NVC0_SCREEN_H__
 
+#include "drm-uapi/nouveau_drm.h"
+
 #include "nouveau_screen.h"
 #include "nouveau_mm.h"
 #include "nouveau_fence.h"
@@ -62,6 +64,13 @@ struct nvc0_graph_state {
    struct nvc0_transform_feedback_state *tfb;
    bool seamless_cube_map;
    bool post_depth_coverage;
+   struct {
+      uint32_t id; /* the clear that set up the ZCULL region, 0 if it's off */
+      enum pipe_format format;
+      uint16_t width, height;
+      uint16_t layer;
+      uint8_t level;
+   } zcull;
 };
 
 struct nvc0_cb_binding {
@@ -87,6 +96,9 @@ struct nvc0_screen {
    struct nouveau_bo *tls;
    struct nouveau_bo *txc; /* TIC (offset 0) and TSC (65536) */
    struct nouveau_bo *poly_cache;
+
+   struct drm_nouveau_get_zcull_info zcull; /* 0 if ZCULL can't be used */
+   uint32_t zcull_last_id;
 
    uint8_t gpc_count;
    uint16_t mp_count;

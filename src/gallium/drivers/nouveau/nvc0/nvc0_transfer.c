@@ -699,6 +699,7 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
    }
 
    if (tx->base.usage & PIPE_MAP_WRITE) {
+      nvc0_zcull_resource_written(nvc0, tx->base.resource);
       nvc0_batch_begin_copy(nvc0, (uint64_t)tx->base.layer_stride * tx->nlayers);
       for (i = 0; i < tx->nlayers; ++i) {
          nvc0->m2mf_copy_rect(nvc0, &tx->rect[0], &tx->rect[1],
