@@ -896,6 +896,15 @@ nve4_delete_texture_handle(struct pipe_context *pipe, uint64_t handle)
    pipe->delete_sampler_state(pipe, sampler);
 }
 
+/* The next draw lists the handles that are still resident again. Without this,
+ * the list of an open batch would keep a texture that can be deleted now.
+ */
+static void
+nvc0_resident_removed(struct nvc0_context *nvc0)
+{
+   nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+}
+
 static void
 nve4_make_texture_handle_resident(struct pipe_context *pipe,
                                   uint64_t handle, bool resident)
@@ -917,6 +926,7 @@ nve4_make_texture_handle_resident(struct pipe_context *pipe,
          if (pos->handle == handle) {
             list_del(&pos->list);
             free(pos);
+            nvc0_resident_removed(nvc0);
             break;
          }
       }
@@ -1435,6 +1445,7 @@ nve4_make_image_handle_resident(struct pipe_context *pipe, uint64_t handle,
          if (pos->handle == handle) {
             list_del(&pos->list);
             free(pos);
+            nvc0_resident_removed(nvc0);
             break;
          }
       }
@@ -1526,6 +1537,7 @@ gm107_make_image_handle_resident(struct pipe_context *pipe, uint64_t handle,
          if (pos->handle == handle) {
             list_del(&pos->list);
             free(pos);
+            nvc0_resident_removed(nvc0);
             break;
          }
       }

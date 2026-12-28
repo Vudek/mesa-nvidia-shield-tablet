@@ -901,6 +901,15 @@ nvc0_program_upload(struct nvc0_context *nvc0, struct nvc0_program *prog)
             return false;
          }
 
+         /* The draws so far were recorded with the old segment, but the
+          * following ones need the new one. */
+         if (nvc0->draw_batch_has_text) {
+            nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
+            BCTX_REFN_bo(nvc0->bufctx_3d, 3D_TEXT,
+                         NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD,
+                         screen->text);
+         }
+
          /* Re-upload the builtin function into the new code segment. */
          nvc0_program_library_upload(nvc0);
       }

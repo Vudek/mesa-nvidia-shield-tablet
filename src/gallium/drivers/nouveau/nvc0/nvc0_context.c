@@ -137,6 +137,21 @@ nvc0_flush(struct pipe_context *pipe,
    nouveau_context_update_frame_stats(&nvc0->base);
 }
 
+/* Drops the buffers that are only listed for the draws of a batch. */
+void
+nvc0_batch_release_buffers(struct nvc0_context *nvc0)
+{
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
+
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+
+   nvc0->draw_batch_has_text = false;
+   pipe_resource_reference(&nvc0->draw_batch_index_res, NULL);
+   nouveau_bo_ref(NULL, &nvc0->draw_batch_index_bo);
+}
+
 /* Submits the open batch, if there is one, and restores the per-draw state. */
 void
 nvc0_batch_flush_locked(struct nvc0_context *nvc0)
@@ -153,11 +168,6 @@ nvc0_batch_flush_locked(struct nvc0_context *nvc0)
 
    nvc0->draw_batch_active = false;
    nvc0->draw_batch_count = 0;
-   nvc0->draw_batch_has_text = false;
-   nvc0->draw_batch_index_res = NULL;
-   nvc0->draw_batch_index_address = 0;
-   nvc0->draw_batch_index_limit = 0;
-   nvc0->draw_batch_index_format = 0;
 
    /* This also emits the fence. Otherwise each wait for something in this batch
     * would have to submit the pushbuf again. */
@@ -166,9 +176,7 @@ nvc0_batch_flush_locked(struct nvc0_context *nvc0)
    PUSH_KICK(push);
 
    nouveau_pushbuf_bufctx(push, NULL);
-   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
-   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
-   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+   nvc0_batch_release_buffers(nvc0);
 }
 
 /* Submits the pushbuf, with a batch or not. */

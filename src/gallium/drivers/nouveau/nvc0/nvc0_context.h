@@ -299,7 +299,10 @@ struct nvc0_context {
    bool draw_batch_active;
    struct nouveau_fence *draw_batch_fence;
    bool draw_batch_has_text;
-   struct nv04_resource *draw_batch_index_res;
+   /* These are references, because the application can delete the buffer or
+    * replace its storage before the batch is submitted. */
+   struct pipe_resource *draw_batch_index_res;
+   struct nouveau_bo *draw_batch_index_bo;
    uint64_t draw_batch_index_address;
    uint64_t draw_batch_index_limit;
    unsigned draw_batch_index_format;
@@ -374,6 +377,7 @@ void nvc0_bufctx_fence(struct nvc0_context *, struct nouveau_bufctx *,
 MUST_CHECK bool nvc0_default_kick_notify(struct nouveau_context *);
 void nvc0_batch_flush(struct nvc0_context *);
 void nvc0_batch_flush_locked(struct nvc0_context *);
+void nvc0_batch_release_buffers(struct nvc0_context *);
 bool nvc0_batch_prepare(struct nvc0_context *, bool batchable);
 void nvc0_batch_add(struct nvc0_context *);
 void nvc0_batch_begin_copy(struct nvc0_context *, uint64_t size);

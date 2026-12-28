@@ -744,7 +744,7 @@ nvc0_screen_resize_text_area(struct nvc0_screen *screen, struct nouveau_pushbuf 
     * segment, as it may have commands that will reference it.
     */
    if (screen->text)
-      PUSH_REF1(screen->base.pushbuf, screen->text,
+      PUSH_REF1(push, screen->text,
                 NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD);
    nouveau_bo_ref(NULL, &screen->text);
    screen->text = bo;

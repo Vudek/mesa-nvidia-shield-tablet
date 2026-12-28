@@ -1177,7 +1177,8 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       const uint64_t limit = buf->address + buf->base.width0 - 1;
       const unsigned format = info->index_size >> 1;
       const bool same_index = batch_reuse &&
-         nvc0->draw_batch_index_res == buf &&
+         nvc0->draw_batch_index_res == &buf->base &&
+         nvc0->draw_batch_index_bo == buf->bo &&
          nvc0->draw_batch_index_address == buf->address &&
          nvc0->draw_batch_index_limit == limit &&
          nvc0->draw_batch_index_format == format;
@@ -1205,9 +1206,13 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             PUSH_DATA (push, format);
          }
 
+         /* The pushbuf keeps the previous index buffer until it's submitted.
+          * It must not stay in this list, because it can be freed then. */
+         nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
          BCTX_REFN(nvc0->bufctx_3d, 3D_IDX, buf, RD);
          nvc0_resource_validate(nvc0, buf, NOUVEAU_BO_RD);
-         nvc0->draw_batch_index_res = buf;
+         pipe_resource_reference(&nvc0->draw_batch_index_res, &buf->base);
+         nouveau_bo_ref(buf->bo, &nvc0->draw_batch_index_bo);
          nvc0->draw_batch_index_address = buf->address;
          nvc0->draw_batch_index_limit = limit;
          nvc0->draw_batch_index_format = format;
@@ -1264,8 +1269,6 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 
    nouveau_pushbuf_bufctx(push, NULL);
 
-   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
-   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
-   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+   nvc0_batch_release_buffers(nvc0);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 }
