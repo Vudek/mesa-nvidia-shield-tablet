@@ -111,7 +111,7 @@ nvc0_staging_trim(struct nvc0_context *nvc0)
    }
 }
 
-static void nvc0_batch_finish(struct nvc0_context *, bool);
+static void nvc0_submit_locked(struct nvc0_context *);
 
 static void
 nvc0_flush(struct pipe_context *pipe,
@@ -120,42 +120,36 @@ nvc0_flush(struct pipe_context *pipe,
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
 
-   if (nvc0->draw_batch_active) {
-      /* Combine the last batched draws with the requested fence: take the
-       * fence reference first, restore the default kick handler so it emits
-       * the fence into the batched pushbuf, then kick and clean up. */
-      if (fence)
-         nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
-                           nvc0->base.screen);
-      nvc0->base.kick_notify = nvc0_default_kick_notify;
-      nvc0_batch_finish(nvc0, true);
-   } else {
-      if (fence)
-         nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
-                           nvc0->base.screen);
-      PUSH_KICK(nvc0->base.pushbuf); /* fencing handled in kick_notify */
+   /* Another context can flush the batch at any time. */
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   if (fence)
+      nouveau_fence_ref(nvc0->base.fence, (struct nouveau_fence **)fence,
+                        nvc0->base.screen);
+   if (flags & PIPE_FLUSH_DEFERRED) {
+      /* The fence is submitted with the draws, or when someone asks for it. */
+      simple_mtx_unlock(&nvc0->screen->state_lock);
+      return;
    }
+   nvc0_submit_locked(nvc0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0_staging_trim(nvc0);
    nouveau_context_update_frame_stats(&nvc0->base);
 }
 
-/* Kick any deferred 3D draws and restore the per-draw state.  Used when an
- * operation that cannot be folded into the current batch is about to run. */
-static void
-nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
+/* Submits the open batch, if there is one, and restores the per-draw state. */
+void
+nvc0_batch_flush_locked(struct nvc0_context *nvc0)
 {
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
 
    if (!nvc0->draw_batch_active)
       return;
 
-   bool fence_changed = nvc0->draw_batch_fence &&
-                        nvc0->base.fence != nvc0->draw_batch_fence;
    if (nvc0->draw_batch_fence)
       nouveau_fence_ref(NULL, &nvc0->draw_batch_fence, nvc0->base.screen);
-   if (fence_changed)
-      nvc0->state.flushed = true;
 
    nvc0->draw_batch_active = false;
    nvc0->draw_batch_count = 0;
@@ -165,11 +159,11 @@ nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
    nvc0->draw_batch_index_limit = 0;
    nvc0->draw_batch_index_format = 0;
 
-   if (default_notify)
-      nvc0->base.kick_notify = nvc0_default_kick_notify;
+   /* This also emits the fence. Otherwise each wait for something in this batch
+    * would have to submit the pushbuf again. */
+   nvc0->base.kick_notify = nvc0_default_kick_notify;
    nouveau_pushbuf_bufctx(push, nvc0->bufctx_3d);
    PUSH_KICK(push);
-   nvc0->base.kick_notify = nvc0_default_kick_notify;
 
    nouveau_pushbuf_bufctx(push, NULL);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
@@ -177,10 +171,97 @@ nvc0_batch_finish(struct nvc0_context *nvc0, bool default_notify)
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
 }
 
+/* Submits the pushbuf, with a batch or not. */
+static void
+nvc0_submit_locked(struct nvc0_context *nvc0)
+{
+   if (nvc0->draw_batch_active)
+      nvc0_batch_flush_locked(nvc0);
+   else
+      PUSH_KICK(nvc0->base.pushbuf); /* fencing handled in kick_notify */
+}
+
+/* Call this before recording a draw or clear. Submits the open batch if it's
+ * full or if the operation can't be added to it. Returns whether the operation
+ * continues an open batch. The state lock has to be held until the operation is
+ * recorded, because other contexts can flush the batch.
+ */
+bool
+nvc0_batch_prepare(struct nvc0_context *nvc0, bool batchable)
+{
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
+
+   if (nvc0->draw_batch_active && nvc0->draw_batch_fence &&
+       nvc0->base.fence != nvc0->draw_batch_fence) {
+      /* A mid-batch wait/kick advanced the context fence; resource fences
+       * from the first part must be refreshed before more draws reuse them. */
+      nvc0->state.flushed = true;
+      nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
+                        nvc0->base.screen);
+   }
+
+   if (nvc0->draw_batch_active &&
+       (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit ||
+        nouveau_fence_full(nvc0->base.fence)))
+      nvc0_batch_flush_locked(nvc0);
+   else if (nouveau_fence_full(nvc0->base.fence))
+      PUSH_KICK(nvc0->base.pushbuf); /* so that the memory can be freed */
+
+   return nvc0->draw_batch_active;
+}
+
+/* Leaves the recorded draw or clear in the batch instead of submitting it. */
+void
+nvc0_batch_add(struct nvc0_context *nvc0)
+{
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
+
+   if (!nvc0->draw_batch_active) {
+      nvc0->draw_batch_active = true;
+      nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
+                        nvc0->base.screen);
+   }
+   nvc0->draw_batch_count++;
+}
+
+/* The source of a copy can only be freed after the batch was submitted, so
+ * don't collect large ones. Submitting costs little compared to these.
+ */
+#define NVC0_BATCH_COPY_MAX (256 << 10)
+
+/* Call these around copies by the copy engine. Small ones are added to the open
+ * batch. They run in order with the draws, because the GPU waits for idle when
+ * it switches to another engine and back.
+ */
+void
+nvc0_batch_begin_copy(struct nvc0_context *nvc0, uint64_t size)
+{
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_prepare(nvc0, size <= NVC0_BATCH_COPY_MAX);
+   nvc0->base.fence->work_bytes += size;
+}
+
+void
+nvc0_batch_end_copy(struct nvc0_context *nvc0)
+{
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+
+   /* The texture cache isn't flushed for textures that stay bound. */
+   PUSH_SPACE(push, 1);
+   IMMED_NVC0(push, NVC0_3D(TEX_CACHE_CTL), 0);
+
+   if (nvc0->draw_batch_active)
+      nvc0_batch_add(nvc0);
+
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+}
+
 void
 nvc0_batch_flush(struct nvc0_context *nvc0)
 {
-   nvc0_batch_finish(nvc0, false);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
@@ -189,15 +270,30 @@ nvc0_context_flush_batch(struct nouveau_context *nv)
    nvc0_batch_flush(nvc0_context(&nv->pipe));
 }
 
+/* The fence can belong to another context than the one of this thread. */
+static void
+nvc0_context_submit_fence(struct nouveau_fence *fence)
+{
+   struct nvc0_context *nvc0 = nvc0_context(&fence->context->pipe);
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   if (fence->state < NOUVEAU_FENCE_STATE_FLUSHED)
+      nvc0_submit_locked(nvc0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+}
+
 static void
 nvc0_texture_barrier(struct pipe_context *pipe, unsigned flags)
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_prepare(nvc0, true);
+   PUSH_SPACE(push, 2);
    IMMED_NVC0(push, NVC0_3D(SERIALIZE), 0);
    IMMED_NVC0(push, NVC0_3D(TEX_CACHE_CTL), 0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
@@ -210,7 +306,9 @@ nvc0_memory_barrier(struct pipe_context *pipe, unsigned flags)
    if (!(flags & ~PIPE_BARRIER_UPDATE))
       return;
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_prepare(nvc0, true);
+   PUSH_SPACE(push, 2);
 
    if (flags & PIPE_BARRIER_MAPPED_BUFFER) {
       for (i = 0; i < nvc0->num_vtxbufs; ++i) {
@@ -257,12 +355,15 @@ nvc0_memory_barrier(struct pipe_context *pipe, unsigned flags)
       nvc0->cb_dirty = true;
    if (flags & (PIPE_BARRIER_VERTEX_BUFFER | PIPE_BARRIER_INDEX_BUFFER))
       nvc0->base.vbo_dirty = true;
+
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
 nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
 {
-   struct nouveau_pushbuf *push = nvc0_context(pipe)->base.pushbuf;
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    int string_words = len / 4;
    int data_words;
 
@@ -273,6 +374,7 @@ nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
       data_words = string_words;
    else
       data_words = string_words + !!(len & 3);
+   simple_mtx_lock(&nvc0->screen->state_lock);
    BEGIN_NIC0(push, SUBC_3D(NV04_GRAPH_NOP), data_words);
    if (string_words)
       PUSH_DATAp(push, str, string_words);
@@ -281,6 +383,7 @@ nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
       memcpy(&data, &str[string_words * 4], len & 3);
       PUSH_DATA (push, data);
    }
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static enum pipe_reset_status
@@ -406,7 +509,7 @@ nvc0_default_kick_notify(struct nouveau_context *context)
 
    if (!_nouveau_fence_next(context))
       return false;
-   _nouveau_fence_update(context->screen, true);
+   _nouveau_fence_update(context->screen, context);
 
    nvc0->state.flushed = true;
    return true;
@@ -551,6 +654,8 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    nvc0->base.kick_notify = nvc0_default_kick_notify;
    nvc0->base.pushbuf->rsvd_kick = 5;
    nvc0->base.flush_batch = nvc0_context_flush_batch;
+   nvc0->base.submit_fence = nvc0_context_submit_fence;
+   nvc0->base.batch_lock = &screen->state_lock;
 
    {
       int64_t batch = debug_get_num_option("NOUVEAU_GALLIUM_DRAW_BATCH", 32);

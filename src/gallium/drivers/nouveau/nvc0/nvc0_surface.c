@@ -216,12 +216,23 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
    bool m2mf;
    unsigned dst_layer = dstz, src_layer = src_box->z;
 
-   nvc0_batch_flush(nvc0);
-
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
+      /* without a domain, the CPU copies and maps the buffers */
+      const bool gpu = nv04_resource(dst)->domain && nv04_resource(src)->domain;
+
+      if (gpu)
+         nvc0_batch_begin_copy(nvc0, 0);
+      else
+         nvc0_batch_flush(nvc0);
       nouveau_copy_buffer(&nvc0->base,
                           nv04_resource(dst), dstx,
                           nv04_resource(src), src_box->x, src_box->width);
+      if (gpu) {
+         /* the destination can stay bound */
+         nvc0->base.vbo_dirty = true;
+         nvc0->cb_dirty = true;
+         nvc0_batch_end_copy(nvc0);
+      }
       NOUVEAU_DRV_STAT(&nvc0->screen->base, buf_copy_bytes, src_box->width);
       return;
    }
@@ -250,6 +261,8 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
       nv50_m2mf_rect_setup(&srect, src, src_level,
                            src_box->x, src_box->y, src_box->z);
 
+      /* the GPU doesn't need extra memory for this */
+      nvc0_batch_begin_copy(nvc0, 0);
       for (i = 0; i < src_box->depth; ++i) {
          nvc0->m2mf_copy_rect(nvc0, &drect, &srect, nx, ny);
 
@@ -263,8 +276,11 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
          else
             srect.base += src_mt->layer_stride;
       }
+      nvc0_batch_end_copy(nvc0);
       return;
    }
+
+   nvc0_batch_flush(nvc0);
 
    assert(nv50_2d_dst_format_faithful(dst->format));
    assert(nv50_2d_src_format_faithful(src->format));
@@ -357,6 +373,8 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
       /* tiled textures don't have to be fenced, they're not mapped directly */
       nvc0_resource_fence(nvc0, res, NOUVEAU_BO_WR);
    }
+
+   nvc0_set_rt_compression(nvc0, 0, res->bo);
 
    if (!render_condition_enabled)
       IMMED_NVC0(push, NVC0_3D(COND_MODE), NVC0_3D_COND_MODE_ALWAYS);
@@ -627,6 +645,7 @@ nvc0_clear_buffer(struct pipe_context *pipe,
    PUSH_DATA (push, 1);
    PUSH_DATA (push, 0);
    PUSH_DATA (push, 0);
+   nvc0_set_rt_compression(nvc0, 0, buf->bo);
 
    IMMED_NVC0(push, NVC0_3D(ZETA_ENABLE), 0);
    IMMED_NVC0(push, NVC0_3D(MULTISAMPLE_MODE), 0);
@@ -754,12 +773,16 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    struct pipe_framebuffer_state *fb = &nvc0->framebuffer;
+   const bool batchable = nvc0->draw_batch_limit && !nvc0->cond_query;
    unsigned i, j, k;
    uint32_t mode = 0;
 
-   nvc0_batch_flush(nvc0);
-
    simple_mtx_lock(&nvc0->screen->state_lock);
+
+   /* Clears are ordered with the draws, and most render passes start with one,
+    * so keep them in the batch.
+    */
+   nvc0_batch_prepare(nvc0, batchable);
 
    /* don't need NEW_BLEND, COLOR_MASK doesn't affect CLEAR_BUFFERS */
    if (!nvc0_state_validate_3d(nvc0, NVC0_NEW_3D_FRAMEBUFFER))
@@ -844,7 +867,10 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
    }
 
 out:
-   PUSH_KICK(push);
+   if (batchable)
+      nvc0_batch_add(nvc0);
+   else
+      PUSH_KICK(push);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
@@ -1701,6 +1727,7 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+   const bool batchable = nvc0->draw_batch_limit && !nvc0->cond_query;
    bool eng3d = false;
 
    if (info->src.box.width == 0 || info->src.box.height == 0 ||
@@ -1709,8 +1736,6 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
                          "Blit with zero-size src or dst box");
       return;
    }
-
-   nvc0_batch_flush(nvc0);
 
    if (util_format_is_depth_or_stencil(info->dst.resource->format)) {
       if (!(info->mask & PIPE_MASK_ZS))
@@ -1781,8 +1806,20 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       eng3d = true;
 
    simple_mtx_lock(&nvc0->screen->state_lock);
+
+   /* The 3D engine runs blits in order with the draws, and switching to the 2D
+    * engine and back waits for idle, so keep blits in the batch.
+    */
+   nvc0_batch_prepare(nvc0, batchable);
+
    if (nvc0->screen->num_occlusion_queries_active)
       IMMED_NVC0(push, NVC0_3D(SAMPLECNT_ENABLE), 0);
+
+   if (batchable && eng3d &&
+       nv04_resource(info->src.resource)->status & NOUVEAU_BUFFER_STATUS_GPU_WRITING) {
+      IMMED_NVC0(push, NVC0_3D(SERIALIZE), 0);
+      IMMED_NVC0(push, NVC0_3D(TEX_CACHE_CTL), 0);
+   }
 
    if (!eng3d)
       nvc0_blit_eng2d(nvc0, info);
@@ -1791,7 +1828,21 @@ nvc0_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 
    if (nvc0->screen->num_occlusion_queries_active)
       IMMED_NVC0(push, NVC0_3D(SAMPLECNT_ENABLE), 1);
-   PUSH_KICK(push);
+
+   if (batchable) {
+      if (eng3d) {
+         /* the blit dropped the reference to the shader code */
+         nvc0->draw_batch_has_text = false;
+         IMMED_NVC0(push, NVC0_3D(SERIALIZE), 0);
+      }
+      /* The texture cache isn't flushed for textures that stay bound, or for
+       * new views of the destination.
+       */
+      IMMED_NVC0(push, NVC0_3D(TEX_CACHE_CTL), 0);
+      nvc0_batch_add(nvc0);
+   } else {
+      PUSH_KICK(push);
+   }
    simple_mtx_unlock(&nvc0->screen->state_lock);
 
    NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_blit_count, 1);

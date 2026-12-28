@@ -93,6 +93,9 @@ nouveau_screen_fence_finish(struct pipe_screen *screen,
                             struct pipe_fence_handle *pfence,
                             uint64_t timeout)
 {
+   /* Without this, polling for a deferred fence would never end. */
+   nouveau_fence_submit(nouveau_fence(pfence));
+
    if (!timeout)
       return nouveau_fence_signalled(nouveau_fence(pfence));
 
@@ -223,7 +226,7 @@ nouveau_pushbuf_cb(struct nouveau_pushbuf *push)
       if (!p->context->kick_notify(p->context))
          return false;
    } else {
-      _nouveau_fence_update(p->screen, true);
+      _nouveau_fence_update(p->screen, NULL);
    }
 
    NOUVEAU_DRV_STAT(p->screen, pushbuf_count, 1);

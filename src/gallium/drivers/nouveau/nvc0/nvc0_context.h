@@ -373,6 +373,11 @@ void nvc0_bufctx_fence(struct nvc0_context *, struct nouveau_bufctx *,
                        bool on_flush);
 MUST_CHECK bool nvc0_default_kick_notify(struct nouveau_context *);
 void nvc0_batch_flush(struct nvc0_context *);
+void nvc0_batch_flush_locked(struct nvc0_context *);
+bool nvc0_batch_prepare(struct nvc0_context *, bool batchable);
+void nvc0_batch_add(struct nvc0_context *);
+void nvc0_batch_begin_copy(struct nvc0_context *, uint64_t size);
+void nvc0_batch_end_copy(struct nvc0_context *);
 const void *nvc0_get_sample_locations(unsigned);
 
 /* nvc0_draw.c */
@@ -402,6 +407,7 @@ void nvc0_layer_validate(struct nvc0_context *);
 extern void nvc0_init_state_functions(struct nvc0_context *);
 
 /* nvc0_state_validate.c */
+void nvc0_set_rt_compression(struct nvc0_context *, unsigned rt, struct nouveau_bo *);
 struct nvc0_state_validate {
    void (*func)(struct nvc0_context *);
    uint32_t states;

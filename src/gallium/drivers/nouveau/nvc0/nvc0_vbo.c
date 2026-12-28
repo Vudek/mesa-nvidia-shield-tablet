@@ -595,7 +595,7 @@ nvc0_prim_gl(unsigned prim)
 static bool
 nvc0_draw_vbo_kick_notify(struct nouveau_context *context)
 {
-   _nouveau_fence_update(context->screen, true);
+   _nouveau_fence_update(context->screen, context);
    return true;
 }
 
@@ -1086,14 +1086,10 @@ nvc0_draw_can_batch(struct nvc0_context *nvc0,
       return false;
    if (indirect)
       return false;
-   if (nvc0->vbo_user || info->has_user_indices)
-      return false;
    if (!nvc0->vertex || nvc0->vertex->need_conversion)
       return false;
    if (!nvc0->vertprog || !nvc0->vertprog->translated ||
        nvc0->vertprog->vp.edgeflag < PIPE_MAX_ATTRIBS)
-      return false;
-   if (nvc0->state.vbo_mode)
       return false;
    if (nvc0->num_tfbbufs || nvc0->cond_query)
       return false;
@@ -1117,20 +1113,10 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    unsigned count_total = 0;
    bool batchable = nvc0_draw_can_batch(nvc0, info, indirect);
 
-   if (nvc0->draw_batch_active && nvc0->draw_batch_fence &&
-       nvc0->base.fence != nvc0->draw_batch_fence) {
-      /* A mid-batch wait/kick advanced the context fence; resource fences
-       * from the first part must be refreshed before more draws reuse them. */
-      nvc0->state.flushed = true;
-      nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
-                        nvc0->base.screen);
-   }
+   /* dont wanna start trippin */
+   simple_mtx_lock(&nvc0->screen->state_lock);
 
-   if (nvc0->draw_batch_active &&
-       (!batchable || nvc0->draw_batch_count >= nvc0->draw_batch_limit))
-      nvc0_batch_flush(nvc0);
-
-   const bool batch_reuse = batchable && nvc0->draw_batch_active;
+   const bool batch_reuse = nvc0_batch_prepare(nvc0, batchable);
 
    /* The rest is copied straight from util_multi_draw
     *
@@ -1139,9 +1125,6 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
      */
 
    unsigned drawid = drawid_offset;
-
-   /* dont wanna start trippin */
-   simple_mtx_lock(&nvc0->screen->state_lock);
 
    /* NOTE: caller must ensure that (min_index + index_bias) is >= 0 */
    if (info->index_bounds_valid) {
@@ -1260,20 +1243,20 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    }
 
    if (batchable && (drew || nvc0->draw_batch_active)) {
-      if (drew) {
-         if (!nvc0->draw_batch_active) {
-            nvc0->draw_batch_active = true;
-            nouveau_fence_ref(nvc0->base.fence, &nvc0->draw_batch_fence,
-                              nvc0->base.screen);
-         }
-         nvc0->draw_batch_count++;
-      }
+      if (drew)
+         nvc0_batch_add(nvc0);
+      /* The uploaded arrays aren't reused before the GPU is done with them.
+       * Don't collect more of them if they needed extra memory.
+       */
+      const bool runout = nvc0->vbo_user && nvc0->base.scratch.runout;
+      nvc0_release_user_vbufs(nvc0);
+      if (runout)
+         nvc0_batch_flush_locked(nvc0);
       simple_mtx_unlock(&nvc0->screen->state_lock);
       return;
    }
 
    PUSH_KICK(push);
-   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0->base.kick_notify = nvc0_default_kick_notify;
 
@@ -1284,4 +1267,5 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_IDX);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }

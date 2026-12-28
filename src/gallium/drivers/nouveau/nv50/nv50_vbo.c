@@ -751,7 +751,7 @@ nva0_draw_stream_output(struct nv50_context *nv50,
 static bool
 nv50_draw_vbo_kick_notify(struct nouveau_context *context)
 {
-   _nouveau_fence_update(context->screen, true);
+   _nouveau_fence_update(context->screen, context);
    return true;
 }
 
