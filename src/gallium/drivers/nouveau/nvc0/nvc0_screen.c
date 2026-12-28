@@ -411,7 +411,7 @@ nvc0_init_screen_caps(struct nvc0_screen *screen)
 
    caps->opencl_integer_functions = false; /* could be done */
    caps->integer_multiply_32x16 = false; /* could be done */
-   caps->map_unsynchronized_thread_safe = false; /* when we fix MT stuff */
+   caps->map_unsynchronized_thread_safe = true;
    caps->alpha_to_coverage_dither_control = false; /* TODO */
    caps->shader_atomic_int64 = false; /* TODO */
    caps->hardware_gl_select = false;
