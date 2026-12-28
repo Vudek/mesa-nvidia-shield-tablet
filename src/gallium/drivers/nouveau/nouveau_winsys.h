@@ -142,24 +142,41 @@ BEGIN_NI04(struct nouveau_pushbuf *push, int subc, int mthd, unsigned size)
    PUSH_DATA (push, NV04_FIFO_PKHDR_NI(subc, mthd, size));
 }
 
+/* Doesn't block other threads while the GPU is busy. */
+static inline int
+BO_WAIT(struct nouveau_screen *screen, struct nouveau_bo *bo, uint32_t access, struct nouveau_client *client)
+{
+   uint32_t writes;
+   int res;
+
+   if (!(access & NOUVEAU_BO_RDWR))
+      return 0;
+
+   simple_mtx_lock(&screen->fence.lock);
+   bool busy = nouveau_bo_wait_begin(bo, access, client, &writes);
+   simple_mtx_unlock(&screen->fence.lock);
+   if (!busy)
+      return 0;
+
+   res = nouveau_bo_wait_idle(bo, access);
+   if (res == 0) {
+      simple_mtx_lock(&screen->fence.lock);
+      nouveau_bo_wait_end(bo, writes);
+      simple_mtx_unlock(&screen->fence.lock);
+   }
+   return res;
+}
+
 static inline int
 BO_MAP(struct nouveau_screen *screen, struct nouveau_bo *bo, uint32_t access, struct nouveau_client *client)
 {
    int res;
    simple_mtx_lock(&screen->fence.lock);
-   res = nouveau_bo_map(bo, access, client);
+   res = nouveau_bo_map(bo, 0, NULL);
    simple_mtx_unlock(&screen->fence.lock);
-   return res;
-}
-
-static inline int
-BO_WAIT(struct nouveau_screen *screen, struct nouveau_bo *bo, uint32_t access, struct nouveau_client *client)
-{
-   int res;
-   simple_mtx_lock(&screen->fence.lock);
-   res = nouveau_bo_wait(bo, access, client);
-   simple_mtx_unlock(&screen->fence.lock);
-   return res;
+   if (res)
+      return res;
+   return BO_WAIT(screen, bo, access, client);
 }
 
 #define NOUVEAU_RESOURCE_FLAG_LINEAR   (PIPE_RESOURCE_FLAG_DRV_PRIV << 0)
