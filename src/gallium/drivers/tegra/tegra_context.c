@@ -1400,7 +1400,8 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.flush_resource = tegra_flush_resource;
    context->base.invalidate_resource = tegra_invalidate_resource;
 
-   context->base.get_device_reset_status = tegra_get_device_reset_status;
+   if (context->gpu->get_device_reset_status)
+      context->base.get_device_reset_status = tegra_get_device_reset_status;
    if (context->gpu->set_device_reset_callback)
       context->base.set_device_reset_callback = tegra_set_device_reset_callback;
    if (context->gpu->dump_debug_state)

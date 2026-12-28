@@ -43,7 +43,7 @@ nv30_context_kick_notify(struct nouveau_pushbuf *push)
 
    if (!_nouveau_fence_next(p->context))
       return false;
-   _nouveau_fence_update(screen, true);
+   _nouveau_fence_update(screen, p->context);
 
    if (push->bufctx) {
       struct nouveau_bufref *bref;

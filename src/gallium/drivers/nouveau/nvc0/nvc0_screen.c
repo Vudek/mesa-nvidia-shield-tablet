@@ -1068,6 +1068,14 @@ nvc0_screen_create(struct nouveau_device *dev)
 
    nvc0_magic_3d_init(push, screen->eng3d->oclass);
 
+   /* Turn off SET_REDUCE_COLOR_THRESHOLDS_ENABLE like NVK, so that color
+    * reduction only merges identical colors. nvc0_miptree.c uses it on GK20A.
+    */
+   if (dev->chipset == 0xea) {
+      BEGIN_NVC0(push, SUBC_3D(0x0d9c), 1);
+      PUSH_DATA (push, 0);
+   }
+
    ret = nvc0_screen_resize_text_area(screen, push, 1 << 19);
    if (ret)
       FAIL_SCREEN_INIT("Error allocating TEXT area: %d\n", ret);
