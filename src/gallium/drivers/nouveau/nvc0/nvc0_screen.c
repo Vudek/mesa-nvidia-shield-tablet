@@ -411,7 +411,7 @@ nvc0_init_screen_caps(struct nvc0_screen *screen)
 
    caps->opencl_integer_functions = false; /* could be done */
    caps->integer_multiply_32x16 = false; /* could be done */
-   caps->map_unsynchronized_thread_safe = false; /* when we fix MT stuff */
+   caps->map_unsynchronized_thread_safe = true;
    caps->alpha_to_coverage_dither_control = false; /* TODO */
    caps->shader_atomic_int64 = false; /* TODO */
    caps->hardware_gl_select = false;
@@ -744,7 +744,7 @@ nvc0_screen_resize_text_area(struct nvc0_screen *screen, struct nouveau_pushbuf 
     * segment, as it may have commands that will reference it.
     */
    if (screen->text)
-      PUSH_REF1(screen->base.pushbuf, screen->text,
+      PUSH_REF1(push, screen->text,
                 NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD);
    nouveau_bo_ref(NULL, &screen->text);
    screen->text = bo;

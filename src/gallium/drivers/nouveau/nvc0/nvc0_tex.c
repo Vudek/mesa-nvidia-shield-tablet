@@ -815,6 +815,8 @@ nve4_create_texture_handle(struct pipe_context *pipe,
    struct nv50_tsc_entry *tsc = pipe->create_sampler_state(pipe, sampler);
    struct pipe_sampler_view *v = NULL;
 
+   simple_mtx_lock(&nvc0->screen->state_lock);
+
    tsc->id = nvc0_screen_tsc_alloc(nvc0->screen, tsc);
    if (tsc->id < 0)
       goto fail;
@@ -848,9 +850,12 @@ nve4_create_texture_handle(struct pipe_context *pipe,
    nvc0->screen->tic.lock[tic->id / 32] |= 1 << (tic->id % 32);
    nvc0->screen->tsc.lock[tsc->id / 32] |= 1 << (tsc->id % 32);
 
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+
    return 0x100000000ULL | (tsc->id << 20) | tic->id;
 
 fail:
+   simple_mtx_unlock(&nvc0->screen->state_lock);
    pipe->delete_sampler_state(pipe, tsc);
    return 0;
 }
@@ -871,18 +876,33 @@ nve4_delete_texture_handle(struct pipe_context *pipe, uint64_t handle)
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    uint32_t tic = handle & NVE4_TIC_ENTRY_INVALID;
    uint32_t tsc = (handle & NVE4_TSC_ENTRY_INVALID) >> 20;
+   struct pipe_sampler_view *view = NULL;
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
    struct nv50_tic_entry *entry = nvc0->screen->tic.entries[tic];
+   void *sampler = nvc0->screen->tsc.entries[tsc];
 
    if (entry) {
-      struct pipe_sampler_view *view = &entry->pipe;
+      view = &entry->pipe;
       assert(entry->bindless);
       p_atomic_dec(&entry->bindless);
       if (!view_bound(nvc0, view))
          nvc0_screen_tic_unlock(nvc0->screen, entry);
-      pipe_sampler_view_reference(&view, NULL);
    }
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 
-   pipe->delete_sampler_state(pipe, nvc0->screen->tsc.entries[tsc]);
+   /* These take the lock. */
+   pipe_sampler_view_reference(&view, NULL);
+   pipe->delete_sampler_state(pipe, sampler);
+}
+
+/* The next draw lists the handles that are still resident again. Without this,
+ * the list of an open batch would keep a texture that can be deleted now.
+ */
+static void
+nvc0_resident_removed(struct nvc0_context *nvc0)
+{
+   nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_BINDLESS);
 }
 
 static void
@@ -906,6 +926,7 @@ nve4_make_texture_handle_resident(struct pipe_context *pipe,
          if (pos->handle == handle) {
             list_del(&pos->list);
             free(pos);
+            nvc0_resident_removed(nvc0);
             break;
          }
       }
@@ -1304,18 +1325,40 @@ gm107_validate_surfaces(struct nvc0_context *nvc0,
    PUSH_DATA (push, tic->id);
 }
 
+/* Adds a bound image to the buffers that a submission uses. */
+void
+nve4_reference_image(struct nouveau_bufctx *bctx, int bin,
+                     const struct pipe_image_view *view)
+{
+   struct nv04_resource *res = nv04_resource(view->resource);
+
+   if (res->base.target == PIPE_BUFFER &&
+       view->access & PIPE_IMAGE_ACCESS_WRITE)
+      nvc0_mark_image_range_valid(view);
+
+   nvc0_add_resident(bctx, bin, res, NOUVEAU_BO_RDWR);
+}
+
 static inline void
 nve4_update_surface_bindings(struct nvc0_context *nvc0)
 {
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    struct nvc0_screen *screen = nvc0->screen;
-   int i, j, s;
+   int j, s;
 
    for (s = 0; s < 5; s++) {
-      if (!nvc0->images_dirty[s])
-         continue;
+      /* The references to all images were dropped, for all stages. */
+      u_foreach_bit(i, nvc0->images_valid[s])
+         nve4_reference_image(nvc0->bufctx_3d, NVC0_BIND_3D_SUF,
+                              &nvc0->images[s][i]);
 
-      for (i = 0; i < NVC0_MAX_IMAGES; ++i) {
+      /* TODO: Only upload what has changed on GM107+ as well. The TIC entries
+       * of the other images have to be kept locked for that.
+       */
+      if (screen->base.class_3d >= GM107_3D_CLASS)
+         nvc0->images_dirty[s] |= nvc0->images_valid[s];
+
+      u_foreach_bit(i, nvc0->images_dirty[s]) {
          struct pipe_image_view *view = &nvc0->images[s][i];
 
          BEGIN_NVC0(push, NVC0_3D(CB_SIZE), 3);
@@ -1326,15 +1369,7 @@ nve4_update_surface_bindings(struct nvc0_context *nvc0)
          PUSH_DATA (push, NVC0_CB_AUX_SU_INFO(i));
 
          if (view->resource) {
-            struct nv04_resource *res = nv04_resource(view->resource);
-
-            if (res->base.target == PIPE_BUFFER) {
-               if (view->access & PIPE_IMAGE_ACCESS_WRITE)
-                  nvc0_mark_image_range_valid(view);
-            }
-
             nve4_set_surface_info(push, view, nvc0);
-            BCTX_REFN(nvc0->bufctx_3d, 3D_SUF, res, RDWR);
 
             if (nvc0->screen->base.class_3d >= GM107_3D_CLASS)
                gm107_validate_surfaces(nvc0, view, s, i);
@@ -1343,6 +1378,7 @@ nve4_update_surface_bindings(struct nvc0_context *nvc0)
                PUSH_DATA(push, 0);
          }
       }
+      nvc0->images_dirty[s] = 0;
    }
 }
 
@@ -1424,6 +1460,7 @@ nve4_make_image_handle_resident(struct pipe_context *pipe, uint64_t handle,
          if (pos->handle == handle) {
             list_del(&pos->list);
             free(pos);
+            nvc0_resident_removed(nvc0);
             break;
          }
       }
@@ -1515,6 +1552,7 @@ gm107_make_image_handle_resident(struct pipe_context *pipe, uint64_t handle,
          if (pos->handle == handle) {
             list_del(&pos->list);
             free(pos);
+            nvc0_resident_removed(nvc0);
             break;
          }
       }

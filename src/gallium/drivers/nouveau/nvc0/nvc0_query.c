@@ -89,17 +89,18 @@ nvc0_get_query_result_resource(struct pipe_context *pipe,
       assert(!"Unexpected lack of get_query_result_resource");
       return;
    }
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
    q->funcs->get_query_result_resource(nvc0, q, flags, result_type,
                                        index, resource, offset);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
-static void
-nvc0_render_condition(struct pipe_context *pipe,
-                      struct pipe_query *pq,
-                      bool condition, enum pipe_render_cond_flag mode)
+void
+nvc0_render_condition_locked(struct nvc0_context *nvc0,
+                             struct pipe_query *pq,
+                             bool condition, enum pipe_render_cond_flag mode)
 {
-   struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    struct nvc0_query *q = nvc0_query(pq);
    struct nvc0_hw_query *hq = nvc0_hw_query(q);
@@ -108,7 +109,7 @@ nvc0_render_condition(struct pipe_context *pipe,
       mode != PIPE_RENDER_COND_NO_WAIT &&
       mode != PIPE_RENDER_COND_BY_REGION_NO_WAIT;
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
 
    if (!pq) {
       cond = NVC0_3D_COND_MODE_ALWAYS;
@@ -171,6 +172,19 @@ nvc0_render_condition(struct pipe_context *pipe,
       PUSH_DATA (push, hq->bo->offset + hq->offset);
       PUSH_DATA (push, cond);
    }
+}
+
+static void
+nvc0_render_condition(struct pipe_context *pipe,
+                      struct pipe_query *pq,
+                      bool condition, enum pipe_render_cond_flag mode)
+{
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
+   nvc0_render_condition_locked(nvc0, pq, condition, mode);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 int

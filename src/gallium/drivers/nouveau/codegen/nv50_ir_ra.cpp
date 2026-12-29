@@ -578,9 +578,10 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
 
    // remaining live-outs are live until end
    if (bb->getExit()) {
-      for (unsigned int j = 0; j < bb->liveSet.getSize(); ++j)
-         if (bb->liveSet.test(j))
-            addLiveRange(func->getLValue(j), bb, bb->getExit()->serial + 1);
+      const unsigned int size = bb->liveSet.getSize();
+      for (unsigned int j = bb->liveSet.nextSet(0); j < size;
+           j = bb->liveSet.nextSet(j + 1))
+         addLiveRange(func->getLValue(j), bb, bb->getExit()->serial + 1);
    }
 
    for (Instruction *i = bb->getExit(); i && i->op != OP_PHI; i = i->prev) {
@@ -635,7 +636,7 @@ private:
 
       void init(const RegisterSet&, LValue *);
 
-      void addInterference(RIG_Node *);
+      void addInterference(RIG_Node *, MemoryPool& edges);
       void addRegPreference(RIG_Node *);
 
       inline LValue *getValue() const
@@ -701,6 +702,8 @@ private:
 
 private:
    std::stack<uint32_t> stack;
+
+   MemoryPool edges; // of the interference graph, there can be very many
 
    // list headers for simplify() phase
    RIG_Node lo[2];
@@ -1104,12 +1107,12 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
 }
 
 void
-GCRA::RIG_Node::addInterference(RIG_Node *node)
+GCRA::RIG_Node::addInterference(RIG_Node *node, MemoryPool& edges)
 {
    this->degree += relDegree[node->colors][colors];
    node->degree += relDegree[colors][node->colors];
 
-   this->attach(node, Graph::Edge::CROSS);
+   this->attach(node, Graph::Edge::CROSS, &edges);
 }
 
 void
@@ -1119,6 +1122,7 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
 }
 
 GCRA::GCRA(Function *fn, SpillCodeInserter& spill, MergedDefs& mergedDefs) :
+   edges(sizeof(Graph::Edge), 8),
    nodes(NULL),
    nodeCount(0),
    func(fn),
@@ -1195,7 +1199,7 @@ GCRA::buildRIG(ArrayList& insns)
             it = active.erase(it);
          } else {
             if (node->f == cur->f && node->livei.overlaps(cur->livei))
-               cur->addInterference(node);
+               cur->addInterference(node, edges);
             ++it;
          }
       }
@@ -1334,17 +1338,21 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
          const LValue *vD = D->get()->asLValue();
          const LValue *vd = d->get()->asLValue();
 
-         if (!vD->livei.overlaps(vd->livei)) {
-            INFO_DBG(prog->dbgFlags, REG_ALLOC, "(%%%i) X (%%%i): no overlap\n",
-                     vD->id, vd->id);
-            continue;
-         }
-
          uint8_t mask = vD->compound ? vD->compMask : ~0;
          if (vd->compound) {
             mask &= vd->compMask;
          }
          mask &= intfMask;
+
+         // cheaper than comparing the live ranges
+         if (!mask)
+            continue;
+
+         if (!vD->livei.overlaps(vd->livei)) {
+            INFO_DBG(prog->dbgFlags, REG_ALLOC, "(%%%i) X (%%%i): no overlap\n",
+                     vD->id, vd->id);
+            continue;
+         }
 
          INFO_DBG(prog->dbgFlags, REG_ALLOC,
                   "(%%%i)%02x X (%%%i)%02x & %02x: $r%i.%02x\n",
@@ -1353,8 +1361,7 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
                   vd->id,
                   vd->compound ? vd->compMask : intfMask,
                   vB->compMask, intf->reg & ~7, mask);
-         if (mask)
-            regs.occupyMask(node->f, intf->reg & ~7, mask);
+         regs.occupyMask(node->f, intf->reg & ~7, mask);
       }
       }
    } else {

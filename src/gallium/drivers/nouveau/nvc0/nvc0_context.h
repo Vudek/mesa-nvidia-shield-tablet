@@ -299,7 +299,10 @@ struct nvc0_context {
    bool draw_batch_active;
    struct nouveau_fence *draw_batch_fence;
    bool draw_batch_has_text;
-   struct nv04_resource *draw_batch_index_res;
+   /* These are references, because the application can delete the buffer or
+    * replace its storage before the batch is submitted. */
+   struct pipe_resource *draw_batch_index_res;
+   struct nouveau_bo *draw_batch_index_bo;
    uint64_t draw_batch_index_address;
    uint64_t draw_batch_index_limit;
    unsigned draw_batch_index_format;
@@ -375,10 +378,24 @@ MUST_CHECK bool nvc0_default_kick_notify(struct nouveau_context *);
 void nvc0_batch_flush(struct nvc0_context *);
 void nvc0_screen_submit_fence(struct nouveau_fence *);
 void nvc0_batch_flush_locked(struct nvc0_context *);
+void nvc0_batch_release_buffers(struct nvc0_context *);
 bool nvc0_batch_prepare(struct nvc0_context *, bool batchable);
 void nvc0_batch_add(struct nvc0_context *);
 void nvc0_batch_begin_copy(struct nvc0_context *, uint64_t size);
 void nvc0_batch_end_copy(struct nvc0_context *);
+
+/* Other contexts can submit the pushbuf of this one at any time, and that uses
+ * the buffer lists. So they can only be changed with state_lock. This is for
+ * callers that don't hold it.
+ */
+static inline void
+nvc0_bufctx_reset(struct nvc0_context *nvc0, struct nouveau_bufctx *bctx,
+                  int bin)
+{
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nouveau_bufctx_reset(bctx, bin);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+}
 const void *nvc0_get_sample_locations(unsigned);
 
 /* nvc0_draw.c */
@@ -406,6 +423,8 @@ void nvc0_layer_validate(struct nvc0_context *);
 
 /* nvc0_state.c */
 extern void nvc0_init_state_functions(struct nvc0_context *);
+void nvc0_sampler_view_destroy_locked(struct nvc0_context *,
+                                      struct pipe_sampler_view *);
 
 /* nvc0_state_validate.c */
 void nvc0_set_rt_compression(struct nvc0_context *, unsigned rt, struct nouveau_bo *);
@@ -444,6 +463,8 @@ void nve4_set_surface_info(struct nouveau_pushbuf *,
                            const struct pipe_image_view *,
                            struct nvc0_context *);
 void nvc0_mark_image_range_valid(const struct pipe_image_view *);
+void nve4_reference_image(struct nouveau_bufctx *, int bin,
+                          const struct pipe_image_view *);
 bool nvc0_update_tic(struct nvc0_context *, struct nv50_tic_entry *,
                      struct nv04_resource *);
 

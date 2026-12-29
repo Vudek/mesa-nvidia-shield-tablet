@@ -384,7 +384,7 @@ private:
 
    CmpInstruction *findOriginForTestWithZero(Value *);
 
-   bool createMul(DataType ty, Value *def, Value *a, int64_t b, Value *c);
+   Instruction *createMul(DataType ty, Value *def, Value *a, int64_t b, Value *c);
 
    unsigned int foldCount;
 
@@ -987,7 +987,9 @@ ConstantFolding::opnd3(Instruction *i, ImmediateValue &imm2)
    }
 }
 
-bool
+// Returns the instruction that defines def, or NULL if there is no better way
+// than a multiplication.
+Instruction *
 ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *c)
 {
    const Target *target = prog->getTarget();
@@ -998,11 +1000,11 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
       int shl = util_logbase2_64(b);
 
       Value *res = c ? bld.getSSA(typeSizeof(ty)) : def;
-      bld.mkOp2(OP_SHL, ty, res, a, bld.mkImm(shl));
+      Instruction *insn = bld.mkOp2(OP_SHL, ty, res, a, bld.mkImm(shl));
       if (c)
-         bld.mkOp2(OP_ADD, ty, def, res, c);
+         insn = bld.mkOp2(OP_ADD, ty, def, res, c);
 
-      return true;
+      return insn;
    }
 
    //a * (2^shl + 1) -> a << shl + a
@@ -1024,22 +1026,23 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
          insn->src(2).mod = Modifier(NV50_IR_MOD_NEG);
 
       if (c)
-         bld.mkOp2(OP_ADD, TYPE_U32, def, res, c);
+         insn = bld.mkOp2(OP_ADD, TYPE_U32, def, res, c);
 
-      return true;
+      return insn;
    }
 
    if (typeSizeof(ty) == 4 && b >= 0 && b <= 0xffff &&
        target->isOpSupported(OP_XMAD, TYPE_U32)) {
       Value *tmp = bld.mkOp3v(OP_XMAD, TYPE_U32, bld.getSSA(),
                               a, bld.mkImm((uint32_t)b), c ? c : bld.mkImm(0));
-      bld.mkOp3(OP_XMAD, TYPE_U32, def, a, bld.mkImm((uint32_t)b), tmp)->subOp =
-         NV50_IR_SUBOP_XMAD_PSL | NV50_IR_SUBOP_XMAD_H1(0);
+      Instruction *insn = bld.mkOp3(OP_XMAD, TYPE_U32, def,
+                                    a, bld.mkImm((uint32_t)b), tmp);
+      insn->subOp = NV50_IR_SUBOP_XMAD_PSL | NV50_IR_SUBOP_XMAD_H1(0);
 
-      return true;
+      return insn;
    }
 
-   return false;
+   return NULL;
 }
 
 bool
@@ -1138,7 +1141,9 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
       if (!isFloatType(i->dType) && !i->src(t).mod) {
          bld.setPosition(i, false);
          int64_t b = typeSizeof(i->dType) == 8 ? imm0.reg.data.s64 : imm0.reg.data.s32;
-         if (createMul(i->dType, i->getDef(0), i->getSrc(t), b, NULL)) {
+         Instruction *mul = createMul(i->dType, i->getDef(0), i->getSrc(t), b, NULL);
+         if (mul) {
+            newi = mul;
             delete_Instruction(prog, i);
             deleted = true;
          }
@@ -1179,7 +1184,9 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
       if (!isFloatType(i->dType) && !i->subOp && !i->src(t).mod && !i->src(2).mod) {
          bld.setPosition(i, false);
          int64_t b = typeSizeof(i->dType) == 8 ? imm0.reg.data.s64 : imm0.reg.data.s32;
-         if (createMul(i->dType, i->getDef(0), i->getSrc(t), b, i->getSrc(2))) {
+         Instruction *mul = createMul(i->dType, i->getDef(0), i->getSrc(t), b, i->getSrc(2));
+         if (mul) {
+            newi = mul;
             delete_Instruction(prog, i);
             deleted = true;
          }

@@ -41,9 +41,14 @@ new_upload_buffer(struct gl_context *ctx, GLsizeiptr size, uint8_t **ptr)
    obj->Immutable = true;
    obj->GLThreadInternal = true;
 
+   /* Draws use the buffer while it's still mapped and being filled, so it's
+    * persistent and coherent. Drivers have to know this when they create it,
+    * because they can't change it later without a race with the other thread.
+    */
    if (!_mesa_bufferobj_data(ctx, GL_ARRAY_BUFFER, size, NULL,
                           GL_WRITE_ONLY,
-                          GL_CLIENT_STORAGE_BIT | GL_MAP_WRITE_BIT,
+                          GL_CLIENT_STORAGE_BIT | GL_MAP_WRITE_BIT |
+                          GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT,
                           obj)) {
       _mesa_delete_buffer_object(ctx, obj);
       return NULL;
@@ -52,6 +57,8 @@ new_upload_buffer(struct gl_context *ctx, GLsizeiptr size, uint8_t **ptr)
    *ptr = _mesa_bufferobj_map_range(ctx, 0, size,
                                  GL_MAP_WRITE_BIT |
                                  GL_MAP_UNSYNCHRONIZED_BIT |
+                                 GL_MAP_PERSISTENT_BIT |
+                                 GL_MAP_COHERENT_BIT |
                                  MESA_MAP_THREAD_SAFE_BIT,
                                  obj, MAP_GLTHREAD);
    if (!*ptr) {
