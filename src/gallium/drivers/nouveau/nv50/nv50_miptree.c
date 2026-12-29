@@ -255,7 +255,7 @@ nv50_miptree_init_layout_linear(struct nv50_miptree *mt, unsigned pitch_align)
    h = MAX2(h, 8);
    h = util_next_power_of_two(h);
 
-   mt->total_size = mt->level[0].pitch * h;
+   mt->total_size = (uint64_t)mt->level[0].pitch * h;
 
    return true;
 }
@@ -315,7 +315,7 @@ nv50_miptree_init_layout_tiled(struct nv50_miptree *mt)
 
       lvl->pitch = align(nbx * blocksize, tsx);
 
-      mt->total_size += lvl->pitch * align(nby, tsy) * align(d, tsz);
+      mt->total_size += (uint64_t)lvl->pitch * align(nby, tsy) * align(d, tsz);
 
       w = u_minify(w, 1);
       h = u_minify(h, 1);
@@ -323,9 +323,10 @@ nv50_miptree_init_layout_tiled(struct nv50_miptree *mt)
    }
 
    if (pt->array_size > 1) {
-      mt->layer_stride = align(mt->total_size,
-                               NV50_TILE_SIZE(mt->level[0].tile_mode));
-      mt->total_size = mt->layer_stride * pt->array_size;
+      const uint64_t layer_stride =
+         align64(mt->total_size, NV50_TILE_SIZE(mt->level[0].tile_mode));
+      mt->layer_stride = layer_stride;
+      mt->total_size = layer_stride * pt->array_size;
    }
 }
 
@@ -381,6 +382,12 @@ nv50_miptree_create(struct pipe_screen *pscreen,
          return NULL;
       }
    }
+   /* The offsets of levels and layers have 32 bits. */
+   if (mt->total_size > UINT32_MAX) {
+      FREE(mt);
+      return NULL;
+   }
+
    bo_config.nv50.tile_mode = mt->level[0].tile_mode;
 
    if (!bo_config.nv50.memtype && (pt->bind & PIPE_BIND_SHARED))
