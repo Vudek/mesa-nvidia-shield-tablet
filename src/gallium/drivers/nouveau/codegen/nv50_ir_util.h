@@ -564,6 +564,18 @@ public:
 
    inline unsigned int getSize() const { return size; }
 
+   // Returns the first set bit starting at i, or the size if there is none.
+   inline unsigned int nextSet(unsigned int i) const
+   {
+      while (i < size) {
+         const uint32_t bits = data[i / 32] >> (i % 32);
+         if (bits)
+            return MIN2(i + ffs(bits) - 1, size);
+         i = (i / 32 + 1) * 32;
+      }
+      return size;
+   }
+
    void fill(uint32_t val);
 
    void setOr(BitSet *, BitSet *); // second BitSet may be NULL

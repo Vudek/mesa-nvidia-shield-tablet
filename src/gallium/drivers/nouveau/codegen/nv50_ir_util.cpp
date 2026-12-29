@@ -148,8 +148,8 @@ Interval::extend(int a, int b)
    (*nextp) = new Range(a, b);
    (*nextp)->next = r;
 
-   for (r = (*nextp); r->next; r = r->next);
-   tail = r;
+   if (!r)
+      tail = *nextp;
    return true;
 }
 
@@ -166,6 +166,9 @@ bool Interval::overlaps(const Interval &that) const
 #if 1
    Range *a = this->head;
    Range *b = that.head;
+
+   if (!a || !b || a->bgn >= that.tail->end || b->bgn >= this->tail->end)
+      return false;
 
    while (a && b) {
       if (b->bgn < a->end &&
