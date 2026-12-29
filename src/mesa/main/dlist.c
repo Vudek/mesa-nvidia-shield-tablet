@@ -8908,7 +8908,7 @@ save_UniformSubroutinesuiv(GLenum shadertype, GLsizei count,
       GLint *indices_copy = NULL;
 
       if (count > 0)
-         indices_copy = memdup(indices, sizeof(GLuint) * 4 * count);
+         indices_copy = memdup(indices, sizeof(GLuint) * count);
       n[1].e = shadertype;
       n[2].si = count;
       save_pointer(&n[3], indices_copy);
