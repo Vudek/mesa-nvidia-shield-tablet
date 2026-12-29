@@ -65,6 +65,9 @@ public:
    virtual int getLatency(const Instruction *) const;
    virtual int getThroughput(const Instruction *) const;
 
+   virtual bool mayReorder(const Program *) const;
+   virtual int getFreeGPRs(int used) const;
+
    virtual unsigned int getFileSize(DataFile) const;
    virtual unsigned int getFileUnit(DataFile) const;
 

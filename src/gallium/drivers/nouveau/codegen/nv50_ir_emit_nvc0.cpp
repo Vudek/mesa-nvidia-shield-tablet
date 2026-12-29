@@ -3934,14 +3934,8 @@ SchedDataCalculator::calculate(Function *func, bool reorder)
 bool
 calculateSchedDataNVC0(const Target *targ, Function *func)
 {
-   // NIR only orders the instructions for fewer registers and early texture
-   // fetches, and codegen keeps that order. To compare shaders, also set
-   // MESA_SHADER_CACHE_DISABLE=1.
-   const bool reorder = targ->getChipset() == NVISA_GK20A_CHIPSET &&
-                        func->getProgram()->optLevel >= 1 &&
-                        debug_get_bool_option("NV50_PROG_REORDER", true);
-
-   return SchedDataCalculator(targ).calculate(func, reorder);
+   return SchedDataCalculator(targ).calculate(func,
+      targ->mayReorder(func->getProgram()));
 }
 
 void

@@ -682,6 +682,32 @@ int TargetNVC0::getThroughput(const Instruction *i) const
    }
 }
 
+bool TargetNVC0::mayReorder(const Program *prog) const
+{
+   // NIR only orders the instructions for fewer registers and early texture
+   // fetches, and codegen keeps that order. To compare shaders, also set
+   // MESA_SHADER_CACHE_DISABLE=1.
+   return getChipset() == NVISA_GK20A_CHIPSET && prog->optLevel >= 1 &&
+          debug_get_bool_option("NV50_PROG_REORDER", true);
+}
+
+// The 64K registers of an MP are enough for its up to 64 warps of 32 threads if
+// each thread has 32 of them. With more, fewer warps fit. Threads get multiples
+// of 8 registers, and the number of warps is a multiple of 4.
+int TargetNVC0::getFreeGPRs(int used) const
+{
+   auto getWarps = [](int gprs) {
+      return MIN2((65536 / 32 / gprs) & ~3, 64);
+   };
+   if (getChipset() < 0xe4)
+      return used;
+
+   int gprs = align(MAX2(used, 1), 8);
+   while (getWarps(gprs + 8) == getWarps(gprs))
+      gprs += 8;
+   return MIN2(gprs, (int)getFileSize(FILE_GPR));
+}
+
 bool TargetNVC0::canDualIssue(const Instruction *a, const Instruction *b) const
 {
    const OpClass clA = operationClass[a->op];
