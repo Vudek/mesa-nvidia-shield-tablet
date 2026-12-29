@@ -628,7 +628,7 @@ Instruction::setDef(int i, Value *val)
 {
    int size = defs.size();
    if (i >= size) {
-      defs.resize(i + 1);
+      defs.grow(i + 1);
       while (size <= i)
          defs[size++].setInsn(this);
    }
@@ -640,7 +640,7 @@ Instruction::setSrc(int s, Value *val)
 {
    int size = srcs.size();
    if (s >= size) {
-      srcs.resize(s + 1);
+      srcs.grow(s + 1);
       while (size <= s)
          srcs[size++].setInsn(this);
    }
