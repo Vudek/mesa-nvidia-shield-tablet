@@ -3595,8 +3595,10 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       assert(order.size() == insns.size());
 
       // Other warps can use the cycles in which this one waits, but not the
-      // slots that it takes. So don't trade one for the other.
-      if (to.cycle <= bestIssue.cycle && to.slots <= bestIssue.slots &&
+      // slots that it takes. A scheduler has up to 16 warps, so a slot is only
+      // worth it if it saves each of them at least 16 cycles.
+      const int moreSlots = MAX2(to.slots - bestIssue.slots, 0);
+      if (to.cycle + 16 * moreSlots <= bestIssue.cycle &&
           score->getLatestRd() <= bestReady &&
           (to.cycle < bestIssue.cycle || to.slots < bestIssue.slots)) {
          best.swap(order);
