@@ -22,6 +22,8 @@
 
 #include "nv50_ir_target_nvc0.h"
 
+#include <algorithm>
+
 namespace nv50_ir {
 
 // Argh, all these assertions ...
@@ -3186,10 +3188,16 @@ private:
       int preds;
       int height; // cycles from here until all results in the region are ready
    };
+   // Instructions that can change places, up to the next one that can't
+   struct Region
+   {
+      std::vector<Instruction *> insns;
+      std::vector<Node> nodes; // empty if there is nothing to choose
+   };
    bool canMove(const Instruction *) const;
-   void buildGraph(const std::vector<Instruction *>&, std::vector<Node>&) const;
+   void buildGraph(Region&) const;
    enum Priority { HEIGHT, PAIR_HEIGHT, PAIR_ORIGINAL, PRIORITY_COUNT };
-   void scheduleRegion(const std::vector<Instruction *>&, Priority, Issue&,
+   void scheduleRegion(const Region&, Priority, Issue&,
                        std::vector<Instruction *>& order);
    void scheduleBlock(BasicBlock *);
 
@@ -3299,13 +3307,17 @@ SchedDataCalculator::canMove(const Instruction *insn) const
 }
 
 void
-SchedDataCalculator::buildGraph(const std::vector<Instruction *>& insns,
-                                std::vector<Node>& nodes) const
+SchedDataCalculator::buildGraph(Region& region) const
 {
+   const std::vector<Instruction *>& insns = region.insns;
+   std::vector<Node>& nodes = region.nodes;
    // $r0-$r254, $p0-$p6, $c; the others are constants
    const int P = 255, C = P + 7, N = C + 1;
-   std::vector<int> writer(N, -1);
-   std::vector<std::vector<int> > readers(N);
+   int writer[N];
+   // for each register, a list of the instructions that read it since then
+   struct Reader { int insn, next; };
+   std::vector<Reader> readers;
+   int firstReader[N], lastReader[N];
    std::vector<int> loads;
    int store = -1, tex = -1;
 
@@ -3335,6 +3347,9 @@ SchedDataCalculator::buildGraph(const std::vector<Instruction *>& insns,
       nodes[to].preds++;
    };
 
+   std::fill(writer, writer + N, -1);
+   std::fill(firstReader, firstReader + N, -1);
+
    nodes.assign(insns.size(), Node());
    for (int i = 0; i < (int)insns.size(); ++i) {
       const Instruction *insn = insns[i];
@@ -3352,20 +3367,27 @@ SchedDataCalculator::buildGraph(const std::vector<Instruction *>& insns,
          range(insn->getDef(d), a, b);
          for (int r = a; r < b; ++r) {
             depend(writer[r], i);
-            for (int reader : readers[r])
-               depend(reader, i);
+            for (int n = firstReader[r]; n >= 0; n = readers[n].next)
+               depend(readers[n].insn, i);
          }
       }
       for (int s = 0; insn->srcExists(s); ++s) {
          range(insn->getSrc(s), a, b);
-         for (int r = a; r < b; ++r)
-            readers[r].push_back(i);
+         for (int r = a; r < b; ++r) {
+            const int n = readers.size();
+            readers.push_back({ i, -1 });
+            if (firstReader[r] < 0)
+               firstReader[r] = n;
+            else
+               readers[lastReader[r]].next = n;
+            lastReader[r] = n;
+         }
       }
       for (int d = 0; insn->defExists(d); ++d) {
          range(insn->getDef(d), a, b);
          for (int r = a; r < b; ++r) {
             writer[r] = i;
-            readers[r].clear();
+            firstReader[r] = -1;
          }
       }
 
@@ -3437,17 +3459,28 @@ SchedDataCalculator::issue(Issue& to, Instruction *insn)
 // then the one with the longest chain of results that depend on it, or the one
 // that came first.
 void
-SchedDataCalculator::scheduleRegion(const std::vector<Instruction *>& insns,
+SchedDataCalculator::scheduleRegion(const Region& region,
                                     Priority priority, Issue& to,
                                     std::vector<Instruction *>& order)
 {
-   std::vector<Node> nodes;
-   std::vector<int> ready, delays;
+   const std::vector<Instruction *>& insns = region.insns;
+   const std::vector<Node>& nodes = region.nodes;
+   std::vector<int> ready, delays, preds;
 
-   buildGraph(insns, nodes);
-   for (int i = 0; i < (int)insns.size(); ++i)
+   if (nodes.empty()) {
+      for (Instruction *insn : insns) {
+         issue(to, insn);
+         order.push_back(insn);
+      }
+      return;
+   }
+
+   preds.reserve(nodes.size());
+   for (int i = 0; i < (int)insns.size(); ++i) {
+      preds.push_back(nodes[i].preds);
       if (!nodes[i].preds)
          ready.push_back(i);
+   }
 
    while (!ready.empty()) {
       int best = -1, bestStart = 0;
@@ -3504,7 +3537,7 @@ SchedDataCalculator::scheduleRegion(const std::vector<Instruction *>& insns,
       issue(to, insns[i]);
       order.push_back(insns[i]);
       for (int succ : nodes[i].succs)
-         if (!--nodes[succ].preds)
+         if (!--preds[succ])
             ready.push_back(succ);
    }
 }
@@ -3515,7 +3548,8 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
    const RegScores savedScore = *score;
    const int savedData = prevData;
    const operation savedOp = prevOp;
-   std::vector<Instruction *> insns, best;
+   std::vector<Instruction *> insns, best, order;
+   std::vector<Region> regions(1);
    Issue bestIssue = { NULL, 0, 0 };
    int bestReady;
 
@@ -3528,25 +3562,35 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       issue(bestIssue, insn);
    bestReady = score->getLatestRd();
 
+   // the last one ends the block, or its results are used after it
+   for (Instruction *insn : insns) {
+      if (insn != insns.back() && canMove(insn))
+         regions.back().insns.push_back(insn);
+      else
+         regions.emplace_back();
+   }
+   for (Region& region : regions)
+      if (region.insns.size() > 1)
+         buildGraph(region);
+
    strict = true;
    for (int p = 0; p < PRIORITY_COUNT; ++p) {
-      std::vector<Instruction *> order, region;
       Issue to = { NULL, 0, 0 };
+      size_t pos = 0;
 
       *score = savedScore;
       prevData = savedData;
       prevOp = savedOp;
 
-      for (Instruction *insn : insns) {
-         // the last one ends the block, or its results are used after it
-         if (insn != insns.back() && canMove(insn)) {
-            region.push_back(insn);
-            continue;
-         }
+      order.clear();
+      for (const Region& region : regions) {
          scheduleRegion(region, (Priority)p, to, order);
-         region.clear();
-         issue(to, insn);
-         order.push_back(insn);
+         pos += region.insns.size();
+         if (pos == insns.size())
+            break;
+         // the one that has to stay between two regions
+         issue(to, insns[pos]);
+         order.push_back(insns[pos++]);
       }
       assert(order.size() == insns.size());
 
