@@ -246,14 +246,20 @@ nve4_compute_validate_surfaces(struct nvc0_context *nvc0)
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    uint64_t address;
    const int s = 5;
-   int i, j;
+   int j;
 
-   if (!nvc0->images_dirty[s])
-      return;
+   /* The references to all images were dropped. */
+   u_foreach_bit(i, nvc0->images_valid[s])
+      nve4_reference_image(nvc0->bufctx_cp, NVC0_BIND_CP_SUF,
+                           &nvc0->images[s][i]);
+
+   /* See nve4_update_surface_bindings(). */
+   if (nvc0->screen->base.class_3d >= GM107_3D_CLASS)
+      nvc0->images_dirty[s] |= nvc0->images_valid[s];
 
    address = nvc0->screen->uniform_bo->offset + NVC0_CB_AUX_INFO(s);
 
-   for (i = 0; i < NVC0_MAX_IMAGES; ++i) {
+   u_foreach_bit(i, nvc0->images_dirty[s]) {
       struct pipe_image_view *view = &nvc0->images[s][i];
 
       BEGIN_NVC0(push, NVE4_CP(UPLOAD_DST_ADDRESS_HIGH), 2);
@@ -266,15 +272,7 @@ nve4_compute_validate_surfaces(struct nvc0_context *nvc0)
       PUSH_DATA (push, NVE4_COMPUTE_UPLOAD_EXEC_LINEAR | (0x20 << 1));
 
       if (view->resource) {
-         struct nv04_resource *res = nv04_resource(view->resource);
-
-         if (res->base.target == PIPE_BUFFER) {
-            if (view->access & PIPE_IMAGE_ACCESS_WRITE)
-               nvc0_mark_image_range_valid(view);
-         }
-
          nve4_set_surface_info(push, view, nvc0);
-         BCTX_REFN(nvc0->bufctx_cp, CP_SUF, res, RDWR);
 
          if (nvc0->screen->base.class_3d >= GM107_3D_CLASS)
             gm107_compute_validate_surfaces(nvc0, view, i);
@@ -283,6 +281,7 @@ nve4_compute_validate_surfaces(struct nvc0_context *nvc0)
             PUSH_DATA(push, 0);
       }
    }
+   nvc0->images_dirty[s] = 0;
 }
 
 /* Thankfully, textures with samplers follow the normal rules. */
