@@ -27,6 +27,7 @@
 #include "util/u_draw.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
+#include "util/u_vbuf.h"
 #include "translate/translate.h"
 
 #include "nvc0/nvc0_context.h"
@@ -1096,6 +1097,50 @@ nvc0_draw_can_batch(struct nvc0_context *nvc0,
    return true;
 }
 
+/* Which vertices do these non-indexed draws use? */
+static void
+nvc0_draw_arrays_bounds(struct nvc0_context *nvc0,
+                        const struct pipe_draw_start_count_bias *draws,
+                        unsigned num_draws)
+{
+   uint32_t first = ~0, last = 0;
+
+   for (unsigned i = 0; i < num_draws; i++) {
+      if (!draws[i].count)
+         continue;
+      first = MIN2(first, draws[i].start);
+      last = MAX2(last, draws[i].start + draws[i].count - 1);
+   }
+
+   nvc0->vb_elt_first = first <= last ? first : 0;
+   nvc0->vb_elt_limit = first <= last ? last - first : 0;
+}
+
+/* Draw one at a time, each with its own index bounds. */
+static void
+nvc0_draw_vbo_split_bias(struct pipe_context *pipe,
+                         const struct pipe_draw_info *info,
+                         unsigned drawid_offset,
+                         const struct pipe_draw_start_count_bias *draws,
+                         unsigned num_draws)
+{
+   struct pipe_draw_info single = *info;
+
+   single.index_bias_varies = false;
+   for (unsigned i = 0; i < num_draws; i++) {
+      if (!draws[i].count)
+         continue;
+      u_vbuf_get_minmax_index(pipe, info, &draws[i],
+                              &single.min_index, &single.max_index);
+      single.index_bounds_valid = true;
+      if (single.min_index > single.max_index)
+         continue; /* only restart indices */
+      nvc0_draw_vbo(pipe, &single,
+                    drawid_offset + (info->increment_draw_id ? i : 0),
+                    NULL, &draws[i], 1);
+   }
+}
+
 /* Thin wrapper to avoid kicking every 3 ns during multidraw */
 
 void
@@ -1111,6 +1156,16 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    struct nvc0_screen *screen = nvc0->screen;
    unsigned vram_domain = NV_VRAM_DOMAIN(&screen->base);
    unsigned count_total = 0;
+
+   /* The index bounds are those of all draws together, and don't say which
+    * vertices of a user buffer to upload if each draw has its own bias.
+    */
+   if (info->index_size && info->index_bias_varies && !indirect &&
+       nvc0->vbo_user & ~nvc0->vertex->constant_vbos) {
+      nvc0_draw_vbo_split_bias(pipe, info, drawid_offset, draws, num_draws);
+      return;
+   }
+
    bool batchable = nvc0_draw_can_batch(nvc0, info, indirect);
 
    /* dont wanna start trippin */
@@ -1130,6 +1185,9 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    if (info->index_bounds_valid) {
       nvc0->vb_elt_first = info->min_index + (info->index_size ? draws->index_bias : 0);
       nvc0->vb_elt_limit = info->max_index - info->min_index;
+   } else if (nvc0->vbo_user && !info->index_size && !indirect) {
+      /* glMultiDrawArrays() doesn't set the bounds */
+      nvc0_draw_arrays_bounds(nvc0, draws, num_draws);
    } else {
       nvc0->vb_elt_first = 0;
       nvc0->vb_elt_limit = ~0;
