@@ -188,7 +188,7 @@ driver_nouveau = declare_dependency(
 
 # These need the simulated GPU
 if with_tests and with_tools.contains('drm-shim')
-  foreach t : ['nvc0_draw_tfb']
+  foreach t : ['nvc0_draw_tfb', 'nvc0_map_thread_safe']
     test(
       t,
       executable(
@@ -200,7 +200,7 @@ if with_tests and with_tools.contains('drm-shim')
         link_with : [libgalliumvl, libgallium],
         dependencies : [
           driver_nouveau, dep_libdrm, idep_libnouveauwinsys, idep_mesautil,
-          idep_nir,
+          idep_nir, dep_thread,
         ],
       ),
       env : {
