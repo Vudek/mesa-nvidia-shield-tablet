@@ -1155,7 +1155,11 @@ bool Converter::assignSlots() {
             v->si = index + i;
             v->mask |= getMaskForType(type, i) << var->data.location_frac;
 
-            if (nir->info.outputs_read & 1ull << slot)
+            /* Every slot has its own bit. Patch outputs have separate ones,
+             * but don't need this.
+             */
+            if (!var->data.patch &&
+                nir->info.outputs_read & BITFIELD64_BIT(slot + i))
                v->oread = 1;
          }
          info_out->numOutputs = std::max<uint8_t>(info_out->numOutputs, vary);
