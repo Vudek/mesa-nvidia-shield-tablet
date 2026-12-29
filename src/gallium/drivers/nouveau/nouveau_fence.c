@@ -476,10 +476,13 @@ nouveau_fence_ref_current(struct nouveau_context *nv, struct nouveau_fence **ref
 void
 nouveau_fence_submit(struct nouveau_fence *fence)
 {
-   /* The context can be gone if the fence has been submitted. */
-   if (fence->state < NOUVEAU_FENCE_STATE_FLUSHED &&
-       fence->context->submit_fence)
-      fence->context->submit_fence(fence);
+   struct nouveau_screen *screen = fence->screen;
+
+   /* Don't use fence->context here. Another thread can submit the fence and
+    * destroy its context at any time. submit_fence() checks this again. */
+   if (screen->submit_fence &&
+       p_atomic_read(&fence->state) < NOUVEAU_FENCE_STATE_FLUSHED)
+      screen->submit_fence(fence);
 }
 
 bool
