@@ -157,7 +157,7 @@ void Graph::Node::cut()
 }
 
 Graph::Edge::Edge(Node *org, Node *tgt, Type kind, MemoryPool *pool)
-   : pool(pool)
+   : data(-1), pool(pool)
 {
    target = tgt;
    origin = org;
