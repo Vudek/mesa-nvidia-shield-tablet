@@ -1325,18 +1325,40 @@ gm107_validate_surfaces(struct nvc0_context *nvc0,
    PUSH_DATA (push, tic->id);
 }
 
+/* Adds a bound image to the buffers that a submission uses. */
+void
+nve4_reference_image(struct nouveau_bufctx *bctx, int bin,
+                     const struct pipe_image_view *view)
+{
+   struct nv04_resource *res = nv04_resource(view->resource);
+
+   if (res->base.target == PIPE_BUFFER &&
+       view->access & PIPE_IMAGE_ACCESS_WRITE)
+      nvc0_mark_image_range_valid(view);
+
+   nvc0_add_resident(bctx, bin, res, NOUVEAU_BO_RDWR);
+}
+
 static inline void
 nve4_update_surface_bindings(struct nvc0_context *nvc0)
 {
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
    struct nvc0_screen *screen = nvc0->screen;
-   int i, j, s;
+   int j, s;
 
    for (s = 0; s < 5; s++) {
-      if (!nvc0->images_dirty[s])
-         continue;
+      /* The references to all images were dropped, for all stages. */
+      u_foreach_bit(i, nvc0->images_valid[s])
+         nve4_reference_image(nvc0->bufctx_3d, NVC0_BIND_3D_SUF,
+                              &nvc0->images[s][i]);
 
-      for (i = 0; i < NVC0_MAX_IMAGES; ++i) {
+      /* TODO: Only upload what has changed on GM107+ as well. The TIC entries
+       * of the other images have to be kept locked for that.
+       */
+      if (screen->base.class_3d >= GM107_3D_CLASS)
+         nvc0->images_dirty[s] |= nvc0->images_valid[s];
+
+      u_foreach_bit(i, nvc0->images_dirty[s]) {
          struct pipe_image_view *view = &nvc0->images[s][i];
 
          BEGIN_NVC0(push, NVC0_3D(CB_SIZE), 3);
@@ -1347,15 +1369,7 @@ nve4_update_surface_bindings(struct nvc0_context *nvc0)
          PUSH_DATA (push, NVC0_CB_AUX_SU_INFO(i));
 
          if (view->resource) {
-            struct nv04_resource *res = nv04_resource(view->resource);
-
-            if (res->base.target == PIPE_BUFFER) {
-               if (view->access & PIPE_IMAGE_ACCESS_WRITE)
-                  nvc0_mark_image_range_valid(view);
-            }
-
             nve4_set_surface_info(push, view, nvc0);
-            BCTX_REFN(nvc0->bufctx_3d, 3D_SUF, res, RDWR);
 
             if (nvc0->screen->base.class_3d >= GM107_3D_CLASS)
                gm107_validate_surfaces(nvc0, view, s, i);
@@ -1364,6 +1378,7 @@ nve4_update_surface_bindings(struct nvc0_context *nvc0)
                PUSH_DATA(push, 0);
          }
       }
+      nvc0->images_dirty[s] = 0;
    }
 }
 
