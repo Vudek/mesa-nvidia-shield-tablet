@@ -58,6 +58,8 @@ public:
       inline Type getType() const { return type; }
       const char *typeStr() const;
 
+      int data; // for the user of the graph, -1 at first
+
    private:
       Node *origin;
       Node *target;

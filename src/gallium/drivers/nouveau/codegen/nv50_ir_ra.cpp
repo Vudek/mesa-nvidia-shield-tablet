@@ -1403,37 +1403,33 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
 
    if (vA->compound | vB->compound) {
       // NOTE: this only works for >aligned< register tuples !
-      for (const ValueDef *D : mergedDefs(vA)) {
-      for (const ValueDef *d : mergedDefs(vB)) {
-         const LValue *vD = D->get()->asLValue();
-         const LValue *vd = d->get()->asLValue();
+      // The nodes are coloured several times, but their live ranges stay.
+      int& overlap = ei.getEdge()->data;
+      if (overlap < 0) {
+         overlap = 0;
+         for (const ValueDef *D : mergedDefs(vA)) {
+         for (const ValueDef *d : mergedDefs(vB)) {
+            const LValue *vD = D->get()->asLValue();
+            const LValue *vd = d->get()->asLValue();
 
-         uint8_t mask = vD->compound ? vD->compMask : ~0;
-         if (vd->compound) {
-            mask &= vd->compMask;
+            uint8_t mask = vD->compound ? vD->compMask : ~0;
+            if (vd->compound)
+               mask &= vd->compMask;
+
+            // cheaper than comparing the live ranges
+            if (!(mask & ~overlap))
+               continue;
+            if (vD->livei.overlaps(vd->livei))
+               overlap |= mask;
          }
-         mask &= intfMask;
-
-         // cheaper than comparing the live ranges
-         if (!mask)
-            continue;
-
-         if (!vD->livei.overlaps(vd->livei)) {
-            INFO_DBG(prog->dbgFlags, REG_ALLOC, "(%%%i) X (%%%i): no overlap\n",
-                     vD->id, vd->id);
-            continue;
          }
-
-         INFO_DBG(prog->dbgFlags, REG_ALLOC,
-                  "(%%%i)%02x X (%%%i)%02x & %02x: $r%i.%02x\n",
-                  vD->id,
-                  vD->compound ? vD->compMask : 0xff,
-                  vd->id,
-                  vd->compound ? vd->compMask : intfMask,
-                  vB->compMask, intf->reg & ~7, mask);
+      }
+      const uint8_t mask = overlap & intfMask;
+      INFO_DBG(prog->dbgFlags, REG_ALLOC,
+               "(%%%i) X (%%%i)%02x & %02x: $r%i.%02x\n",
+               vA->id, vB->id, vB->compMask, overlap, intf->reg & ~7, mask);
+      if (mask)
          regs.occupyMask(node->f, intf->reg & ~7, mask);
-      }
-      }
    } else {
       INFO_DBG(prog->dbgFlags, REG_ALLOC,
                "(%%%i) X (%%%i): $r%i + %u\n",
