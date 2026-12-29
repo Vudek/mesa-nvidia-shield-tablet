@@ -940,6 +940,16 @@ nvc0_draw_indirect(struct nvc0_context *nvc0, const struct pipe_draw_info *info,
    }
 }
 
+static void
+nvc0_reference_indirect(struct nvc0_context *nvc0, struct pipe_resource *res)
+{
+   struct nv04_resource *buf = nv04_resource(res);
+
+   /* These draws are never batched, so this list is empty afterwards. */
+   BCTX_REFN(nvc0->bufctx_3d, 3D_IDX, buf, RD);
+   nvc0_resource_validate(nvc0, buf, NOUVEAU_BO_RD);
+}
+
 static inline void
 nvc0_update_prim_restart(struct nvc0_context *nvc0, bool en, uint32_t index)
 {
@@ -1279,6 +1289,13 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          nvc0->draw_batch_index_limit = limit;
          nvc0->draw_batch_index_format = format;
       }
+   }
+
+   if (unlikely(indirect && indirect->buffer)) {
+      /* The GPU reads the parameters, so nothing may overwrite them before. */
+      nvc0_reference_indirect(nvc0, indirect->buffer);
+      if (indirect->indirect_draw_count)
+         nvc0_reference_indirect(nvc0, indirect->indirect_draw_count);
    }
 
    list_for_each_entry(struct nvc0_resident, resident, &nvc0->tex_head, list) {
