@@ -458,12 +458,20 @@ validate_list_cp[] = {
    { nve4_compute_validate_constbufs,     NVC0_NEW_CP_CONSTBUF    },
 };
 
-/* Enough for everything that a direct dispatch does after the validation. */
+/* Enough for everything that a dispatch does after the validation, including
+ * the space that BEGIN_NVC0() and others want to have left. An indirect one also
+ * uploads the descriptor, and reads its buffer up to 5 times. Each time takes two
+ * entries in the list of commands of the submission.
+ */
 #define NVE4_LAUNCH_SPACE 64
+#define NVE4_LAUNCH_SPACE_INDIRECT 192
+#define NVE4_LAUNCH_PUSHES_INDIRECT 16
 
 static bool
-nve4_state_validate_cp(struct nvc0_context *nvc0, uint32_t mask)
+nve4_state_validate_cp(struct nvc0_context *nvc0, uint32_t mask, bool indirect)
 {
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+   struct nvc0_screen *screen = nvc0->screen;
    bool ret;
 
    ret = nvc0_state_validate(nvc0, mask, validate_list_cp,
@@ -471,9 +479,18 @@ nve4_state_validate_cp(struct nvc0_context *nvc0, uint32_t mask)
                              nvc0->bufctx_cp);
 
    /* Nothing after this may submit the pushbuf before the launch, because the
-    * buffers would have the old fence then.
+    * buffers would have the old fence then. So make sure that there is enough
+    * space, and that it has all buffers. The code segment is added here because
+    * the validation can replace it.
     */
-   PUSH_SPACE(nvc0->base.pushbuf, NVE4_LAUNCH_SPACE);
+   BCTX_REFN_bo(nvc0->bufctx_cp, CP_TEXT,
+                NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD, screen->text);
+   if (unlikely(indirect))
+      PUSH_SPACE_EX(push, NVE4_LAUNCH_SPACE_INDIRECT, 0,
+                    NVE4_LAUNCH_PUSHES_INDIRECT);
+   else
+      PUSH_SPACE(push, NVE4_LAUNCH_SPACE);
+   ret &= PUSH_VAL(push) == 0;
 
    /* Draws may have reset state.flushed, or the status of a buffer. */
    nvc0_bufctx_fence(nvc0, nvc0->bufctx_cp, true);
@@ -500,9 +517,6 @@ nve4_compute_upload_input(struct nvc0_context *nvc0,
    if (unlikely(info->indirect)) {
       struct nv04_resource *res = nv04_resource(info->indirect);
       uint32_t offset = res->offset + info->indirect_offset;
-
-      PUSH_SPACE_EX(push, 32, 0, 1);
-      PUSH_REF1(push, res->bo, NOUVEAU_BO_RD | res->domain);
 
       BEGIN_1IC0(push, NVE4_CP(UPLOAD_EXEC), 1 + 8);
       PUSH_DATA (push, NVE4_COMPUTE_UPLOAD_EXEC_LINEAR | (0x20 << 1));
@@ -779,9 +793,6 @@ nve4_upload_indirect_desc(struct nouveau_pushbuf *push,
    PUSH_DATA (push, length);
    PUSH_DATA (push, 1);
 
-   PUSH_SPACE_EX(push, 32, 0, 1);
-   PUSH_REF1(push, res->bo, NOUVEAU_BO_RD | res->domain);
-
    BEGIN_1IC0(push, NVE4_CP(UPLOAD_EXEC), 1 + (length / 4));
    PUSH_DATA (push, NVE4_COMPUTE_UPLOAD_EXEC_LINEAR | (0x08 << 1));
    nouveau_pushbuf_data(push, res->bo, bo_offset,
@@ -817,6 +828,8 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    }
    BCTX_REFN_bo(nvc0->bufctx_cp, CP_DESC, NOUVEAU_BO_GART | NOUVEAU_BO_RD,
                 desc_bo);
+   if (unlikely(info->indirect))
+      BCTX_REFN(nvc0->bufctx_cp, CP_DESC, nv04_resource(info->indirect), RD);
 
    list_for_each_entry(struct nvc0_resident, resident, &nvc0->tex_head, list) {
       nvc0_add_resident(nvc0->bufctx_cp, NVC0_BIND_CP_BINDLESS, resident->buf,
@@ -828,9 +841,10 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
                         resident->flags);
    }
 
-   ret = !nve4_state_validate_cp(nvc0, ~0);
+   ret = !nve4_state_validate_cp(nvc0, ~0, info->indirect);
    if (ret)
       goto out;
+   ASSERTED const struct nouveau_fence *fence = nvc0->base.fence;
 
    if (nvc0->screen->compute->oclass >= GV100_COMPUTE_CLASS)
       gv100_compute_setup_launch_desc(nvc0, desc, info);
@@ -884,8 +898,6 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    }
 
    /* upload descriptor and flush */
-   PUSH_SPACE_EX(push, 32, 1, 0);
-   PUSH_REF1(push, screen->text, NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD);
    BEGIN_NVC0(push, NVE4_CP(LAUNCH_DESC_ADDRESS), 1);
    PUSH_DATA (push, desc_gpuaddr >> 8);
    if (screen->compute->oclass < GA102_COMPUTE_CLASS) {
@@ -900,6 +912,7 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    PUSH_DATA (push, 0);
 
    nvc0_update_compute_invocations_counter(nvc0, info);
+   assert(nvc0->base.fence == fence); /* see nve4_state_validate_cp() */
 
 out:
    if (ret)
@@ -907,6 +920,7 @@ out:
 
    /* The submission has its own references. */
    nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_DESC);
+   nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_TEXT);
    nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_BINDLESS);
 
    /* Don't collect more descriptors if they needed extra memory. */
