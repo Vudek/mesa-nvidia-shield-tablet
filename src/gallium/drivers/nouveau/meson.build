@@ -188,7 +188,7 @@ driver_nouveau = declare_dependency(
 
 # These need the simulated GPU
 if with_tests and with_tools.contains('drm-shim')
-  foreach t : ['nvc0_compute_space', 'nvc0_draw_tfb', 'nvc0_map_thread_safe']
+  foreach t : ['nvc0_buffer_fences', 'nvc0_compute_space', 'nvc0_draw_tfb', 'nvc0_map_thread_safe']
     test(
       t,
       executable(
