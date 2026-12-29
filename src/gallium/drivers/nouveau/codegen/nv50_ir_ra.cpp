@@ -48,6 +48,7 @@ public:
    bool testOccupy(DataFile f, int32_t reg, unsigned int size);
 
    inline int getMaxAssigned(DataFile f) const { return fill[f]; }
+   inline void setMaxAssigned(DataFile f, int reg) { fill[f] = reg; }
 
    inline unsigned int getFileSize(DataFile f) const
    {
@@ -170,6 +171,60 @@ RegisterSet::testOccupy(DataFile f, int32_t reg, unsigned int size)
    occupy(f, reg, size);
    return true;
 }
+
+// Remembers where the live ranges in each register start and end, to find
+// registers that nothing else uses shortly before or after a new live range.
+class RegisterUses
+{
+public:
+   static constexpr int MAX_DISTANCE = 16; // further away is as good
+
+   void init(int regs, int length)
+   {
+      stride = length / 32 + 2;
+      data.assign(regs * stride, 0);
+   }
+
+   void add(int reg, int count, const Interval& livei)
+   {
+      for (; count > 0; --count, ++reg) {
+         mark(reg, livei.begin());
+         mark(reg, livei.end());
+      }
+   }
+
+   // up to MAX_DISTANCE
+   int distance(int reg, int count, const Interval& livei) const
+   {
+      uint32_t before = 0, after = 0;
+
+      for (; count > 0; --count, ++reg) {
+         before |= window(reg, livei.begin() - MAX_DISTANCE + 1);
+         after |= window(reg, livei.end());
+      }
+      return MIN2(before ? MAX_DISTANCE - util_last_bit(before) : MAX_DISTANCE,
+                  after ? ffs(after) - 1 : MAX_DISTANCE);
+   }
+
+private:
+   inline void mark(int reg, int pos)
+   {
+      data[reg * stride + pos / 32] |= 1u << (pos % 32);
+   }
+
+   // MAX_DISTANCE bits from pos on
+   inline uint32_t window(int reg, int pos) const
+   {
+      if (pos < 0)
+         return (window(reg, 0) << -pos) & ((1u << MAX_DISTANCE) - 1);
+      const uint32_t *const w = &data[reg * stride + pos / 32];
+      const uint64_t bits = w[0] | (uint64_t)w[1] << 32;
+      return (bits >> (pos % 32)) & ((1u << MAX_DISTANCE) - 1);
+   }
+
+   std::vector<uint32_t> data;
+   int stride;
+};
 
 class RegAlloc
 {
@@ -685,7 +740,10 @@ private:
    bool doCoalesce(ArrayList&, unsigned int mask);
    void calculateSpillWeights();
    bool simplify();
-   bool selectRegisters();
+   void findCopies(ArrayList&);
+   bool spreadRegister(RIG_Node *, int limit);
+   bool colorNodes(const std::vector<uint32_t>& order, int limit);
+   bool selectRegisters(ArrayList&);
    void cleanup(const bool success);
 
    void simplifyEdge(RIG_Node *, RIG_Node *);
@@ -733,6 +791,17 @@ private:
    static const RelDegree relDegree;
 
    RegisterSet regs;
+
+   // to spread values over more registers
+   struct Copy
+   {
+      uint32_t node; // on the other side of the MOV
+      int offset; // from its register to the one that makes the MOV a no-op
+      int next;
+   };
+   std::vector<Copy> copies;
+   std::vector<int> firstCopy; // by node
+   RegisterUses uses;
 
    SpillCodeInserter& spill;
    std::list<ValuePair> mustSpill;
@@ -1372,14 +1441,82 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
    }
 }
 
-bool
-GCRA::selectRegisters()
+// A MOV disappears if both of its sides end up in the same register.
+void
+GCRA::findCopies(ArrayList& insns)
 {
-   INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nSELECT phase\n");
+   auto add = [&](const LValue *a, const LValue *b, int offset) {
+      const uint32_t node = a->join->id;
+      copies.push_back({ (uint32_t)b->join->id, offset, firstCopy[node] });
+      firstCopy[node] = copies.size() - 1;
+   };
+   auto getOffset = [](const LValue *v) {
+      return v->compound ? ffs(v->compMask) - 1 : 0;
+   };
 
-   while (!stack.empty()) {
-      RIG_Node *node = &nodes[stack.top()];
-      stack.pop();
+   copies.clear();
+   firstCopy.assign(nodeCount, -1);
+
+   for (ArrayList::Iterator it = insns.iterator(); !it.end(); it.next()) {
+      const Instruction *insn = reinterpret_cast<Instruction *>(it.get());
+      if (insn->op != OP_MOV ||
+          insn->def(0).getFile() != FILE_GPR ||
+          insn->src(0).getFile() != FILE_GPR)
+         continue;
+      const LValue *def = insn->getDef(0)->asLValue();
+      const LValue *src = insn->getSrc(0)->asLValue();
+      if (def->join == src->join)
+         continue;
+      const int offset = getOffset(src) - getOffset(def);
+      add(def, src, offset);
+      add(src, def, -offset);
+   }
+}
+
+// Results that share a register have to be calculated one after the other. So
+// choose the one of the free registers whose other values are furthest away,
+// to let the scheduler reorder the instructions.
+bool
+GCRA::spreadRegister(RIG_Node *node, int limit)
+{
+   const int count = node->colors;
+   const int align = util_next_power_of_two(count);
+   int best = -1;
+
+   limit = MIN2(limit, node->maxReg);
+
+   for (int c = firstCopy[node->getValue()->id]; c >= 0; c = copies[c].next) {
+      const int other = nodes[copies[c].node].reg;
+      const int reg = other + copies[c].offset;
+      if (other >= 0 && reg >= 0 && !(reg % align) && reg + count <= limit &&
+          !regs.isOccupied(node->f, reg, count)) {
+         node->reg = reg;
+         return true;
+      }
+   }
+
+   for (int reg = 0; reg + count <= limit; reg += align) {
+      if (regs.isOccupied(node->f, reg, count))
+         continue;
+      const int distance = uses.distance(reg, count, node->livei);
+      if (distance > best) {
+         best = distance;
+         node->reg = reg;
+         if (distance == RegisterUses::MAX_DISTANCE)
+            break;
+      }
+   }
+   return best >= 0;
+}
+
+// Without a limit, use as few registers as possible, and spill if there still
+// aren't enough. Otherwise, spread the values over the GPRs below the limit.
+bool
+GCRA::colorNodes(const std::vector<uint32_t>& order, int limit)
+{
+   for (const uint32_t id : order) {
+      RIG_Node *node = &nodes[id];
+      const bool spread = limit && node->f == FILE_GPR;
 
       regs.reset(node->f);
 
@@ -1402,25 +1539,100 @@ GCRA::selectRegisters()
             }
          }
       }
-      if (node->reg >= 0)
-         continue;
-      LValue *lval = node->getValue();
-      if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
-         regs.print(node->f);
-      bool ret = regs.assign(node->reg, node->f, node->colors, node->maxReg);
-      if (ret) {
-         INFO_DBG(prog->dbgFlags, REG_ALLOC, "assigned reg %i\n", node->reg);
-      } else {
-         INFO_DBG(prog->dbgFlags, REG_ALLOC, "must spill: %%%i (size %u)\n",
-                  lval->id, lval->reg.size);
-         Symbol *slot = NULL;
-         if (lval->reg.file == FILE_GPR)
-            slot = spill.assignSlot(node->livei, lval->reg.size);
-         mustSpill.push_back(ValuePair(lval, slot));
+      if (node->reg < 0) {
+         LValue *lval = node->getValue();
+         if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
+            regs.print(node->f);
+         bool ret;
+         if (spread) {
+            ret = spreadRegister(node, limit);
+            if (!ret)
+               return false;
+            regs.occupy(node->f, node->reg, node->colors);
+         } else {
+            ret = regs.assign(node->reg, node->f, node->colors, node->maxReg);
+         }
+         if (ret) {
+            INFO_DBG(prog->dbgFlags, REG_ALLOC, "assigned reg %i\n", node->reg);
+         } else {
+            INFO_DBG(prog->dbgFlags, REG_ALLOC, "must spill: %%%i (size %u)\n",
+                     lval->id, lval->reg.size);
+            Symbol *slot = NULL;
+            if (lval->reg.file == FILE_GPR)
+               slot = spill.assignSlot(node->livei, lval->reg.size);
+            mustSpill.push_back(ValuePair(lval, slot));
+         }
+      }
+      if (spread)
+         uses.add(node->reg, node->colors, node->livei);
+   }
+   return mustSpill.empty();
+}
+
+bool
+GCRA::selectRegisters(ArrayList& insns)
+{
+   const Target *targ = prog->getTarget();
+   const int fixedGPR = regs.getMaxAssigned(FILE_GPR);
+   const bool mayReorder = targ->mayReorder(prog);
+   std::vector<uint32_t> order;
+   bool done = false;
+
+   INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nSELECT phase\n");
+
+   for (; !stack.empty(); stack.pop())
+      order.push_back(stack.top());
+
+   // Returns false if the values don't fit
+   auto trySpread = [&](int usedGPR) {
+      const int limit =
+         targ->getFreeGPRs(MAX2(usedGPR, prog->maxGPR) + 1);
+      int length = 0;
+
+      for (unsigned int i = 0; i < nodeCount; ++i)
+         if (!nodes[i].livei.isEmpty())
+            length = MAX2(length, nodes[i].livei.end());
+      uses.init(limit, length);
+      for (unsigned int i = 0; i < nodeCount; ++i) {
+         const RIG_Node *n = &nodes[i];
+         if (n->reg >= 0 && n->f == FILE_GPR && n->colors &&
+             !n->livei.isEmpty())
+            uses.add(n->reg, n->colors, n->livei);
+      }
+      return colorNodes(order, limit);
+   };
+   auto clear = [&]() {
+      for (const uint32_t id : order)
+         nodes[id].reg = -1;
+      mustSpill.clear();
+      regs.setMaxAssigned(FILE_GPR, fixedGPR);
+   };
+
+   if (mayReorder) {
+      findCopies(insns);
+      done = trySpread(fixedGPR);
+      if (!done)
+         clear();
+   }
+   if (!done) {
+      if (!colorNodes(order, 0))
+         return false;
+      const int usedGPR = regs.getMaxAssigned(FILE_GPR);
+
+      if (mayReorder && targ->getFreeGPRs(usedGPR + 1) >
+                        targ->getFreeGPRs(fixedGPR + 1)) {
+         std::vector<int32_t> packed;
+         for (const uint32_t id : order)
+            packed.push_back(nodes[id].reg);
+         clear();
+         if (!trySpread(usedGPR)) {
+            for (size_t i = 0; i < order.size(); ++i)
+               nodes[order[i]].reg = packed[i];
+            regs.setMaxAssigned(FILE_GPR, usedGPR);
+         }
       }
    }
-   if (!mustSpill.empty())
-      return false;
+
    for (unsigned int i = 0; i < nodeCount; ++i) {
       LValue *lval = nodes[i].getValue();
 
@@ -1510,7 +1722,7 @@ GCRA::allocateRegisters(ArrayList& insns)
    if (!ret)
       goto out;
 
-   ret = selectRegisters();
+   ret = selectRegisters(insns);
    if (!ret) {
       INFO_DBG(prog->dbgFlags, REG_ALLOC,
                "selectRegisters failed, inserting spill code ...\n");

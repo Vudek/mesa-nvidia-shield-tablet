@@ -3595,8 +3595,10 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       assert(order.size() == insns.size());
 
       // Other warps can use the cycles in which this one waits, but not the
-      // slots that it takes. So don't trade one for the other.
-      if (to.cycle <= bestIssue.cycle && to.slots <= bestIssue.slots &&
+      // slots that it takes. A scheduler has up to 16 warps, so a slot is only
+      // worth it if it saves each of them at least 16 cycles.
+      const int moreSlots = MAX2(to.slots - bestIssue.slots, 0);
+      if (to.cycle + 16 * moreSlots <= bestIssue.cycle &&
           score->getLatestRd() <= bestReady &&
           (to.cycle < bestIssue.cycle || to.slots < bestIssue.slots)) {
          best.swap(order);
@@ -3934,14 +3936,8 @@ SchedDataCalculator::calculate(Function *func, bool reorder)
 bool
 calculateSchedDataNVC0(const Target *targ, Function *func)
 {
-   // NIR only orders the instructions for fewer registers and early texture
-   // fetches, and codegen keeps that order. To compare shaders, also set
-   // MESA_SHADER_CACHE_DISABLE=1.
-   const bool reorder = targ->getChipset() == NVISA_GK20A_CHIPSET &&
-                        func->getProgram()->optLevel >= 1 &&
-                        debug_get_bool_option("NV50_PROG_REORDER", true);
-
-   return SchedDataCalculator(targ).calculate(func, reorder);
+   return SchedDataCalculator(targ).calculate(func,
+      targ->mayReorder(func->getProgram()));
 }
 
 void

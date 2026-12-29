@@ -237,6 +237,11 @@ public:
    virtual int getLatency(const Instruction *) const { return 1; }
    virtual int getThroughput(const Instruction *) const { return 1; }
 
+   // whether instructions get reordered after register allocation
+   virtual bool mayReorder(const Program *) const { return false; }
+   // how many GPRs a program that needs @used can have at no cost
+   virtual int getFreeGPRs(int used) const { return used; }
+
    virtual unsigned int getFileSize(DataFile) const = 0;
    virtual unsigned int getFileUnit(DataFile) const = 0;
 
