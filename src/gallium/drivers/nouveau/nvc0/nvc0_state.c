@@ -1327,11 +1327,15 @@ nvc0_set_shader_images(struct pipe_context *pipe,
                        const struct pipe_image_view *images)
 {
    const unsigned s = nvc0_shader_stage(shader);
+   bool changed;
 
-   nvc0_bind_images_range(nvc0_context(pipe), s, start + nr,
-                          unbind_num_trailing_slots, NULL);
-
-   if (!nvc0_bind_images_range(nvc0_context(pipe), s, start, nr, images))
+   /* Any change drops the references to all images, so they have to be
+    * validated again, even if only trailing slots are unbound.
+    */
+   changed = nvc0_bind_images_range(nvc0_context(pipe), s, start + nr,
+                                    unbind_num_trailing_slots, NULL);
+   changed |= nvc0_bind_images_range(nvc0_context(pipe), s, start, nr, images);
+   if (!changed)
       return;
 
    if (s == 5)
