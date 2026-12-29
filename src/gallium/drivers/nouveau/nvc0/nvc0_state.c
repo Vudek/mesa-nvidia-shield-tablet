@@ -1107,9 +1107,11 @@ nvc0_set_vertex_buffers(struct pipe_context *pipe,
        return;
 
     for (i = 0; i < count; ++i) {
-       if (vb[i].is_user_buffer)
-          nvc0->vbo_user |= 1 << i;
-       else if (vb[i].buffer.resource &&
+       /* An enabled array without a pointer is the same as an unbound buffer */
+       if (vb[i].is_user_buffer) {
+          if (vb[i].buffer.user)
+             nvc0->vbo_user |= 1 << i;
+       } else if (vb[i].buffer.resource &&
                 vb[i].buffer.resource->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT)
           nvc0->vtxbufs_coherent |= 1 << i;
     }

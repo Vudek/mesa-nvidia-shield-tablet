@@ -357,6 +357,10 @@ nvc0_validate_vertex_buffers(struct nvc0_context *nvc0)
          continue;
       }
       res = nv04_resource(vb->buffer.resource);
+      if (!res) {
+         IMMED_NVC0(push, NVC0_3D(VERTEX_ARRAY_FETCH(i)), 0);
+         continue;
+      }
       if (res != last_res) {
          last_res = res;
          last_address = res->address;

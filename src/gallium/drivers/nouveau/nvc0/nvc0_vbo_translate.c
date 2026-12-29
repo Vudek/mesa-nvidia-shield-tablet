@@ -61,22 +61,32 @@ nvc0_push_context_init(struct nvc0_context *nvc0, struct push_context *ctx)
    ctx->edgeflag.width = 0;
 }
 
+/* What unbound buffers contain, for the largest offset and format */
+static const uint8_t nvc0_unbound_vtxbuf[2047 + 32];
+
 static inline void
 nvc0_vertex_configure_translate(struct nvc0_context *nvc0, int32_t index_bias)
 {
    struct translate *translate = nvc0->vertex->translate;
    unsigned i;
 
-   for (i = 0; i < nvc0->num_vtxbufs; ++i) {
+   /* num_vtxbufs doesn't include unbound buffers at the end */
+   for (i = 0; i < PIPE_MAX_ATTRIBS; ++i) {
       const uint8_t *map;
       const struct pipe_vertex_buffer *vb = &nvc0->vtxbuf[i];
+
+      if (!nvc0->vertex->vb_access_size[i])
+         continue; /* no element uses it */
+
+      /* This is a union, so it also checks user buffers. */
+      if (!vb->buffer.resource) {
+         translate->set_buffer(translate, i, nvc0_unbound_vtxbuf, 0, 0);
+         continue;
+      }
 
       if (likely(vb->is_user_buffer))
          map = (const uint8_t *)vb->buffer.user;
       else {
-         if (!vb->buffer.resource)
-            continue;
-
          map = nouveau_resource_map_offset(&nvc0->base,
             nv04_resource(vb->buffer.resource), vb->buffer_offset, NOUVEAU_BO_RD);
       }
@@ -112,6 +122,11 @@ nvc0_push_map_edgeflag(struct push_context *ctx, struct nvc0_context *nvc0,
 
    ctx->edgeflag.stride = ve->src_stride;
    ctx->edgeflag.width = util_format_get_blocksize(ve->src_format);
+   if (!vb->buffer.resource) {
+      ctx->edgeflag.data = nvc0_unbound_vtxbuf;
+      ctx->edgeflag.stride = 0;
+      return;
+   }
    if (!vb->is_user_buffer) {
       unsigned offset = vb->buffer_offset + ve->src_offset;
       ctx->edgeflag.data = nouveau_resource_map_offset(&nvc0->base,
