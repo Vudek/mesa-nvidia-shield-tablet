@@ -48,6 +48,12 @@ struct nouveau_screen {
 
    struct nouveau_fence_list fence;
 
+   /* Submits the pushbuf that the fence belongs to, if it isn't submitted yet.
+    * The context of a fence is only valid while its state is below FLUSHED and
+    * the batch_lock of the contexts is held, so the driver has to check that.
+    * NULL if the driver doesn't batch. */
+   void (*submit_fence)(struct nouveau_fence *);
+
    struct nouveau_mman *mm_VRAM;
    struct nouveau_mman *mm_GART;
    /* GK20A only: write-combined GART heap for streaming CPU-written buffers.
