@@ -149,6 +149,25 @@ should_output(struct gl_context *ctx, GLenum error, const char *fmtString)
 }
 
 
+/* Whether a message would reach the application. Without a debug state, nobody
+ * has enabled the debug output, as debug contexts create it at the start.
+ */
+static bool
+debug_message_enabled(struct gl_context *ctx,
+                      enum mesa_debug_source source,
+                      enum mesa_debug_type type,
+                      GLuint id,
+                      enum mesa_debug_severity severity)
+{
+   simple_mtx_lock(&ctx->DebugMutex);
+   bool enabled = ctx->Debug &&
+                  _mesa_debug_is_message_enabled(ctx->Debug, source, type, id,
+                                                 severity);
+   simple_mtx_unlock(&ctx->DebugMutex);
+
+   return enabled;
+}
+
 void
 _mesa_gl_vdebugf(struct gl_context *ctx,
                  GLuint *id,
@@ -162,6 +181,10 @@ _mesa_gl_vdebugf(struct gl_context *ctx,
    int len;
 
    _mesa_debug_get_id(id);
+
+   /* Don't format messages that are thrown away. */
+   if (!debug_message_enabled(ctx, source, type, *id, severity))
+      return;
 
    len = vsnprintf(s, MAX_DEBUG_MESSAGE_LENGTH, fmtString, args);
    if (len >= MAX_DEBUG_MESSAGE_LENGTH)
@@ -239,18 +262,9 @@ _mesa_error( struct gl_context *ctx, GLenum error, const char *fmtString, ... )
 
    do_output = should_output(ctx, error, fmtString);
 
-   simple_mtx_lock(&ctx->DebugMutex);
-   if (ctx->Debug) {
-      do_log = _mesa_debug_is_message_enabled(ctx->Debug,
-                                              MESA_DEBUG_SOURCE_API,
-                                              MESA_DEBUG_TYPE_ERROR,
-                                              error_msg_id,
-                                              MESA_DEBUG_SEVERITY_HIGH);
-   }
-   else {
-      do_log = GL_FALSE;
-   }
-   simple_mtx_unlock(&ctx->DebugMutex);
+   do_log = debug_message_enabled(ctx, MESA_DEBUG_SOURCE_API,
+                                  MESA_DEBUG_TYPE_ERROR, error_msg_id,
+                                  MESA_DEBUG_SEVERITY_HIGH);
 
    if (do_output || do_log) {
       char s[MAX_DEBUG_MESSAGE_LENGTH], s2[MAX_DEBUG_MESSAGE_LENGTH];
