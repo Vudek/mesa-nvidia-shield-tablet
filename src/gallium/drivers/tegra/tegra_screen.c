@@ -257,9 +257,14 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
     * specifying a modifier but still query the modifier associated with the
     * resource (e.g. using gbm_bo_get_modifier()) before handing it to the
     * framebuffer creation API (such as the DRM_IOCTL_MODE_ADDFB2 IOCTL).
+    *
+    * The GPU can't use a depth buffer together with a linear color buffer, so
+    * let it pick a block-linear layout if the importer can deal with that. It
+    * has to be one with a modifier: the display can't read compressed images.
     */
    if (template->bind & PIPE_BIND_SCANOUT) {
-      const uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+      const uint64_t modifier = (template->bind & PIPE_BIND_IMPLICIT_LAYOUT) ?
+                                DRM_FORMAT_MOD_INVALID : DRM_FORMAT_MOD_LINEAR;
 
       resource->gpu =
          screen->gpu->resource_create_with_modifiers(screen->gpu, template,
