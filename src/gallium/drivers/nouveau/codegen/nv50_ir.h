@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <deque>
+#include <iterator>
 #include <list>
 #include <unordered_set>
 #include <vector>
@@ -683,6 +684,85 @@ public:
 private:
    Value *value;
    Instruction *insn;
+
+   ValueRef *prevUse; // for the UseList of the value
+   ValueRef *nextUse;
+
+   friend class UseList;
+};
+
+// All references to a value. They are linked to each other, so adding and
+// removing one is cheap, and the order doesn't depend on memory addresses.
+class UseList
+{
+public:
+   class iterator
+   {
+   public:
+      typedef std::forward_iterator_tag iterator_category;
+      typedef ValueRef *value_type;
+      typedef std::ptrdiff_t difference_type;
+      typedef ValueRef *const *pointer;
+      typedef ValueRef *reference;
+
+      iterator(ValueRef *ref = NULL) : ref(ref) { }
+
+      inline ValueRef *operator*() const { return ref; }
+      inline iterator& operator++() { ref = ref->nextUse; return *this; }
+      inline iterator operator++(int)
+      {
+         iterator it = *this;
+         ref = ref->nextUse;
+         return it;
+      }
+      inline bool operator==(const iterator& that) const
+      {
+         return ref == that.ref;
+      }
+      inline bool operator!=(const iterator& that) const
+      {
+         return ref != that.ref;
+      }
+
+   private:
+      ValueRef *ref;
+   };
+
+   UseList() : head(NULL), count(0) { }
+
+   UseList(const UseList&) = delete;
+   UseList& operator=(const UseList&) = delete;
+
+   inline iterator begin() const { return iterator(head); }
+   inline iterator end() const { return iterator(); }
+
+   inline bool empty() const { return !head; }
+   inline unsigned size() const { return count; }
+
+   inline void insert(ValueRef *ref)
+   {
+      ref->prevUse = NULL;
+      ref->nextUse = head;
+      if (head)
+         head->prevUse = ref;
+      head = ref;
+      count++;
+   }
+
+   inline void erase(ValueRef *ref)
+   {
+      if (ref->prevUse)
+         ref->prevUse->nextUse = ref->nextUse;
+      else
+         head = ref->nextUse;
+      if (ref->nextUse)
+         ref->nextUse->prevUse = ref->prevUse;
+      count--;
+   }
+
+private:
+   ValueRef *head;
+   unsigned count;
 };
 
 class ValueDef
@@ -751,10 +831,10 @@ public:
 
    static inline Value *get(Iterator&);
 
-   std::unordered_set<ValueRef *> uses;
+   UseList uses;
    std::list<ValueDef *> defs;
-   typedef std::unordered_set<ValueRef *>::iterator UseIterator;
-   typedef std::unordered_set<ValueRef *>::const_iterator UseCIterator;
+   typedef UseList::iterator UseIterator;
+   typedef UseList::iterator UseCIterator;
    typedef std::list<ValueDef *>::iterator DefIterator;
    typedef std::list<ValueDef *>::const_iterator DefCIterator;
 
