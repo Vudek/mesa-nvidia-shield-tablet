@@ -636,7 +636,7 @@ private:
 
       void init(const RegisterSet&, LValue *);
 
-      void addInterference(RIG_Node *);
+      void addInterference(RIG_Node *, MemoryPool& edges);
       void addRegPreference(RIG_Node *);
 
       inline LValue *getValue() const
@@ -702,6 +702,8 @@ private:
 
 private:
    std::stack<uint32_t> stack;
+
+   MemoryPool edges; // of the interference graph, there can be very many
 
    // list headers for simplify() phase
    RIG_Node lo[2];
@@ -1105,12 +1107,12 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
 }
 
 void
-GCRA::RIG_Node::addInterference(RIG_Node *node)
+GCRA::RIG_Node::addInterference(RIG_Node *node, MemoryPool& edges)
 {
    this->degree += relDegree[node->colors][colors];
    node->degree += relDegree[colors][node->colors];
 
-   this->attach(node, Graph::Edge::CROSS);
+   this->attach(node, Graph::Edge::CROSS, &edges);
 }
 
 void
@@ -1120,6 +1122,7 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
 }
 
 GCRA::GCRA(Function *fn, SpillCodeInserter& spill, MergedDefs& mergedDefs) :
+   edges(sizeof(Graph::Edge), 8),
    nodes(NULL),
    nodeCount(0),
    func(fn),
@@ -1196,7 +1199,7 @@ GCRA::buildRIG(ArrayList& insns)
             it = active.erase(it);
          } else {
             if (node->f == cur->f && node->livei.overlaps(cur->livei))
-               cur->addInterference(node);
+               cur->addInterference(node, edges);
             ++it;
          }
       }
