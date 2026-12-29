@@ -934,6 +934,8 @@ dri_create_image(struct dri_screen *screen,
       tex_usage |= PIPE_BIND_PRIME_BLIT_DST;
    if (use & __DRI_IMAGE_USE_FRONT_RENDERING)
       tex_usage |= PIPE_BIND_USE_FRONT_RENDERING;
+   if (use & __DRI_IMAGE_USE_IMPLICIT_LAYOUT)
+      tex_usage |= PIPE_BIND_IMPLICIT_LAYOUT;
 
    img = CALLOC_STRUCT(dri_image);
    if (!img)

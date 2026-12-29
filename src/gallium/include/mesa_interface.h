@@ -434,6 +434,10 @@ enum dri_loader_cap {
 #define __DRI_IMAGE_USE_PROTECTED       0x0020
 #define __DRI_IMAGE_USE_PRIME_BUFFER    0x0040
 #define __DRI_IMAGE_USE_FRONT_RENDERING 0x0080
+/* Everyone who gets the buffer without a modifier asks the kernel for its
+ * layout, so it doesn't have to be linear for __DRI_IMAGE_USE_SCANOUT.
+ */
+#define __DRI_IMAGE_USE_IMPLICIT_LAYOUT 0x0100
 
 
 #define __DRI_IMAGE_TRANSFER_READ            0x1

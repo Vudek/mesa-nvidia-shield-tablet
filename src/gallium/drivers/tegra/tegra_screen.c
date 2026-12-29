@@ -240,7 +240,6 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
                              const struct pipe_resource *template)
 {
    struct tegra_screen *screen = to_tegra_screen(pscreen);
-   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
    struct tegra_resource *resource;
    int err;
 
@@ -258,13 +257,26 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
     * specifying a modifier but still query the modifier associated with the
     * resource (e.g. using gbm_bo_get_modifier()) before handing it to the
     * framebuffer creation API (such as the DRM_IOCTL_MODE_ADDFB2 IOCTL).
+    *
+    * The GPU can't use a depth buffer together with a linear color buffer, so
+    * let it pick a block-linear layout if the importer can deal with that. It
+    * has to be one with a modifier: the display can't read compressed images.
     */
-   if (template->bind & PIPE_BIND_SCANOUT)
-      modifier = DRM_FORMAT_MOD_LINEAR;
+   if (template->bind & PIPE_BIND_SCANOUT) {
+      const uint64_t modifier = (template->bind & PIPE_BIND_IMPLICIT_LAYOUT) ?
+                                DRM_FORMAT_MOD_INVALID : DRM_FORMAT_MOD_LINEAR;
 
-   resource->gpu = screen->gpu->resource_create_with_modifiers(screen->gpu,
-                                                               template,
-                                                               &modifier, 1);
+      resource->gpu =
+         screen->gpu->resource_create_with_modifiers(screen->gpu, template,
+                                                     &modifier, 1);
+   } else {
+      /*
+       * Don't pass DRM_FORMAT_MOD_INVALID as a modifier instead. The GPU
+       * driver then picks one, but these can only describe uncompressed 2D
+       * images without mipmaps.
+       */
+      resource->gpu = screen->gpu->resource_create(screen->gpu, template);
+   }
    if (!resource->gpu)
       goto free;
 
@@ -642,17 +654,6 @@ tegra_screen_get_dmabuf_modifier_planes(struct pipe_screen *pscreen,
       util_format_get_num_planes(format);
 }
 
-static struct pipe_memory_object *
-tegra_screen_memobj_create_from_handle(struct pipe_screen *pscreen,
-                                       struct winsys_handle *handle,
-                                       bool dedicated)
-{
-   struct tegra_screen *screen = to_tegra_screen(pscreen);
-
-   return screen->gpu->memobj_create_from_handle(screen->gpu, handle,
-                                                 dedicated);
-}
-
 static int
 tegra_screen_get_fd(struct pipe_screen *pscreen)
 {
@@ -731,9 +732,10 @@ tegra_screen_create(int fd)
    screen->base.query_dmabuf_modifiers = tegra_screen_query_dmabuf_modifiers;
    screen->base.is_dmabuf_modifier_supported = tegra_screen_is_dmabuf_modifier_supported;
    screen->base.get_dmabuf_modifier_planes = tegra_screen_get_dmabuf_modifier_planes;
-   screen->base.memobj_create_from_handle = tegra_screen_memobj_create_from_handle;
 
    memcpy((void *)&screen->base.caps, &screen->gpu->caps, sizeof(screen->base.caps));
+   /* the resources that are created from these aren't wrapped */
+   ((struct pipe_caps *)&screen->base.caps)->memobj = false;
    memcpy((void *)screen->base.shader_caps, screen->gpu->shader_caps, sizeof(screen->base.shader_caps));
    memcpy((void *)&screen->base.compute_caps, &screen->gpu->compute_caps, sizeof(screen->base.compute_caps));
    memcpy((void *)&screen->base.nir_options, &screen->gpu->nir_options, sizeof(screen->base.nir_options));

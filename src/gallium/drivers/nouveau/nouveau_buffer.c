@@ -18,6 +18,7 @@ struct nouveau_transfer {
    struct nouveau_bo *bo;
    struct nouveau_mm_allocation *mm;
    uint32_t offset;
+   uint32_t inline_size; /* staging memory behind this struct */
 };
 
 static void *
@@ -184,6 +185,13 @@ enum nouveau_transfer_direction {
    NOUVEAU_TRANSFER_READBACK, /* GPU writes staging; CPU reads it */
 };
 
+static inline uint8_t *
+nouveau_transfer_inline(struct nouveau_transfer *tx)
+{
+   return (uint8_t *)align_uintptr((uintptr_t)(tx + 1),
+                                   NOUVEAU_MIN_BUFFER_MAP_ALIGN);
+}
+
 static unsigned
 nouveau_transfer_staging_size(const struct pipe_box *box)
 {
@@ -206,7 +214,10 @@ nouveau_transfer_staging(struct nouveau_context *nv,
       permit_pb = false;
 
    if ((size <= nv->screen->transfer_pushbuf_threshold) && permit_pb) {
-      tx->map = align_malloc(size, NOUVEAU_MIN_BUFFER_MAP_ALIGN);
+      if (size <= tx->inline_size)
+         tx->map = nouveau_transfer_inline(tx);
+      else
+         tx->map = align_malloc(size, NOUVEAU_MIN_BUFFER_MAP_ALIGN);
       if (tx->map)
          tx->map += adj;
    } else {
@@ -388,6 +399,7 @@ nouveau_buffer_transfer_init(struct nouveau_transfer *tx,
    tx->map = NULL;
    tx->mm = NULL;
    tx->offset = 0;
+   tx->inline_size = 0;
 }
 
 static inline void
@@ -404,8 +416,11 @@ nouveau_buffer_transfer_del(struct nouveau_context *nv,
       tx->mm = NULL;
       tx->map = NULL;
    } else if (tx->map) {
-      align_free(tx->map -
-                 (tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK));
+      uint8_t *map = tx->map -
+                     (tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK);
+
+      if (!tx->inline_size || map != nouveau_transfer_inline(tx))
+         align_free(map);
       tx->map = NULL;
    }
 }
@@ -528,13 +543,26 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
    if (buf->status & NOUVEAU_BUFFER_STATUS_USER_PTR)
       return nouveau_user_ptr_transfer_map(pipe, resource, level, usage, box, ptransfer);
 
-   struct nouveau_transfer *tx = MALLOC_STRUCT(nouveau_transfer);
+   /* Small writes often need staging memory. Allocate it together with the
+    * transfer, because aligned allocations are slow.
+    */
+   uint32_t inline_size = 0;
+   if (usage & PIPE_MAP_WRITE) {
+      inline_size = nouveau_transfer_staging_size(box);
+      if (inline_size > nv->screen->transfer_pushbuf_threshold)
+         inline_size = 0;
+   }
+
+   struct nouveau_transfer *tx =
+      MALLOC(sizeof(*tx) +
+             (inline_size ? inline_size + NOUVEAU_MIN_BUFFER_MAP_ALIGN : 0));
    uint8_t *map;
    int ret;
 
    if (!tx)
       return NULL;
    nouveau_buffer_transfer_init(tx, resource, box, usage);
+   tx->inline_size = inline_size;
    *ptransfer = &tx->base;
 
    if (usage & PIPE_MAP_READ)
