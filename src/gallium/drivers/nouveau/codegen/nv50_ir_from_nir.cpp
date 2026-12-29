@@ -2682,6 +2682,23 @@ Converter::visit(nir_alu_instr *insn)
       break;
    }
    // convert instructions
+   case nir_op_f2f32: {
+      DEFAULT_CHECKS;
+      LValues &newDefs = convert(&insn->def);
+
+      // The hardware can convert either half of a register, so skip the
+      // unpacking. This is what unpackHalf2x16 gets lowered to.
+      nir_alu_instr *unpack = nir_src_as_alu(insn->src[0].src);
+      if (unpack && (unpack->op == nir_op_unpack_32_2x16_split_x ||
+                     unpack->op == nir_op_unpack_32_2x16_split_y)) {
+         mkCvt(OP_CVT, TYPE_F32, newDefs[0], TYPE_F16,
+               getSrc(&unpack->src[0]))->subOp =
+            unpack->op == nir_op_unpack_32_2x16_split_y;
+      } else {
+         mkCvt(OP_CVT, TYPE_F32, newDefs[0], sTypes[0], getSrc(&insn->src[0]));
+      }
+      break;
+   }
    case nir_op_f2i8:
    case nir_op_f2u8:
    case nir_op_i2i8:
@@ -2690,7 +2707,6 @@ Converter::visit(nir_alu_instr *insn)
    case nir_op_f2u16:
    case nir_op_i2i16:
    case nir_op_u2u16:
-   case nir_op_f2f32:
    case nir_op_f2i32:
    case nir_op_f2u32:
    case nir_op_i2f32:
@@ -2772,6 +2788,18 @@ Converter::visit(nir_alu_instr *insn)
       mkCvt(OP_CVT, TYPE_F16, tmpL, TYPE_F32, getSrc(&insn->src[0]));
       mkCvt(OP_CVT, TYPE_F16, tmpH, TYPE_F32, getSrc(&insn->src[1]));
       mkOp3(OP_INSBF, TYPE_U32, newDefs[0], tmpH, mkImm(0x1010), tmpL);
+      break;
+   }
+   case nir_op_unpack_32_2x16_split_x: {
+      LValues &newDefs = convert(&insn->def);
+      mkOp2(OP_AND, TYPE_U32, newDefs[0], getSrc(&insn->src[0]),
+            loadImm(NULL, 0xffff));
+      break;
+   }
+   case nir_op_unpack_32_2x16_split_y: {
+      LValues &newDefs = convert(&insn->def);
+      mkOp2(OP_SHR, TYPE_U32, newDefs[0], getSrc(&insn->src[0]),
+            loadImm(NULL, 16));
       break;
    }
    case nir_op_unpack_64_2x32: {
