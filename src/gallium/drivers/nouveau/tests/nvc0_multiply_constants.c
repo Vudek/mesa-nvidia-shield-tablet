@@ -3,8 +3,10 @@
  *
  * Compiles integer multiplications with all kinds of constants. The compiler
  * replaces many of them with shifts and additions, and must not use the
- * multiplication after that. It can only be seen with -Db_sanitize=undefined,
- * as deleted instructions stay in the memory pool of the compiler.
+ * multiplication after that. Deleted instructions stay in the memory pool of
+ * the compiler, so only the vptr check of UBSan can see it: use
+ * -Db_sanitize=undefined, and with Clang also -Dcpp_args=-fsanitize=vptr, as
+ * -fsanitize=undefined doesn't include it since Clang 21.
  *
  * It runs with the simulated GPU of drm-shim, which doesn't run the shader.
  */
