@@ -270,16 +270,20 @@ nvc0_context_flush_batch(struct nouveau_context *nv)
    nvc0_batch_flush(nvc0_context(&nv->pipe));
 }
 
-/* The fence can belong to another context than the one of this thread. */
-static void
-nvc0_context_submit_fence(struct nouveau_fence *fence)
+/* The fence can belong to another context than the one of this thread. That
+ * context submits all of its fences with state_lock before it's destroyed. So it
+ * still exists if the fence isn't submitted, but only until state_lock is
+ * released.
+ */
+void
+nvc0_screen_submit_fence(struct nouveau_fence *fence)
 {
-   struct nvc0_context *nvc0 = nvc0_context(&fence->context->pipe);
+   struct nvc0_screen *screen = nvc0_screen(&fence->screen->base);
 
-   simple_mtx_lock(&nvc0->screen->state_lock);
-   if (fence->state < NOUVEAU_FENCE_STATE_FLUSHED)
-      nvc0_submit_locked(nvc0);
-   simple_mtx_unlock(&nvc0->screen->state_lock);
+   simple_mtx_lock(&screen->state_lock);
+   if (p_atomic_read(&fence->state) < NOUVEAU_FENCE_STATE_FLUSHED)
+      nvc0_submit_locked(nvc0_context(&fence->context->pipe));
+   simple_mtx_unlock(&screen->state_lock);
 }
 
 static void
@@ -460,9 +464,14 @@ nvc0_destroy(struct pipe_context *pipe)
 
    /* Unset bufctx, we don't want to revalidate any resources after the flush.
     * Other contexts will always set their bufctx again on action calls.
+    *
+    * After this, other threads don't use this context through its fences
+    * anymore. See nvc0_screen_submit_fence().
     */
+   simple_mtx_lock(&nvc0->screen->state_lock);
    nouveau_pushbuf_bufctx(nvc0->base.pushbuf, NULL);
    PUSH_KICK(nvc0->base.pushbuf);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    nvc0_context_unreference_resources(nvc0);
    nvc0_blitctx_destroy(nvc0);
@@ -652,7 +661,6 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    nvc0->base.kick_notify = nvc0_default_kick_notify;
    nvc0->base.pushbuf->rsvd_kick = 5;
    nvc0->base.flush_batch = nvc0_context_flush_batch;
-   nvc0->base.submit_fence = nvc0_context_submit_fence;
    nvc0->base.batch_lock = &screen->state_lock;
 
    {
