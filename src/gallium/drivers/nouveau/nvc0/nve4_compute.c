@@ -459,6 +459,9 @@ validate_list_cp[] = {
    { nve4_compute_validate_constbufs,     NVC0_NEW_CP_CONSTBUF    },
 };
 
+/* Enough for everything that a direct dispatch does after the validation. */
+#define NVE4_LAUNCH_SPACE 64
+
 static bool
 nve4_state_validate_cp(struct nvc0_context *nvc0, uint32_t mask)
 {
@@ -468,8 +471,13 @@ nve4_state_validate_cp(struct nvc0_context *nvc0, uint32_t mask)
                              ARRAY_SIZE(validate_list_cp), &nvc0->dirty_cp,
                              nvc0->bufctx_cp);
 
-   if (unlikely(nvc0->state.flushed))
-      nvc0_bufctx_fence(nvc0, nvc0->bufctx_cp, true);
+   /* Nothing after this may submit the pushbuf before the launch, because the
+    * buffers would have the old fence then.
+    */
+   PUSH_SPACE(nvc0->base.pushbuf, NVE4_LAUNCH_SPACE);
+
+   /* Draws may have reset state.flushed, or the status of a buffer. */
+   nvc0_bufctx_fence(nvc0, nvc0->bufctx_cp, true);
    return ret;
 }
 
@@ -792,9 +800,16 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    struct nouveau_bo *desc_bo;
    int ret;
 
+   /* Like draws, dispatches stay in the pushbuf until something needs their
+    * results. Each one ends with a wait for the GPU to be idle, so the order is
+    * the same as if they were submitted one by one.
+    */
+   bool batchable = nvc0->draw_batch_limit && !info->indirect &&
+                    nvc0->compprog != screen->pm.prog;
+
    /* The descriptor and the buffer lists need the lock as well. */
    simple_mtx_lock(&screen->state_lock);
-   nvc0_batch_flush_locked(nvc0);
+   nvc0_batch_prepare(nvc0, batchable);
 
    desc = nve4_compute_alloc_launch_desc(&nvc0->base, &desc_bo, &desc_gpuaddr);
    if (!desc) {
@@ -816,7 +831,7 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    ret = !nve4_state_validate_cp(nvc0, ~0);
    if (ret)
-      goto out_kick;
+      goto out;
 
    if (nvc0->screen->compute->oclass >= GV100_COMPUTE_CLASS)
       gv100_compute_setup_launch_desc(nvc0, desc, info);
@@ -887,15 +902,25 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    nvc0_update_compute_invocations_counter(nvc0, info);
 
-out_kick:
-   PUSH_KICK(push);
-
 out:
    if (ret)
       NOUVEAU_ERR("Failed to launch grid !\n");
-   nouveau_scratch_done(&nvc0->base);
+
+   /* The submission has its own references. */
    nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_DESC);
    nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_BINDLESS);
+
+   /* Don't collect more descriptors if they needed extra memory. */
+   if (nvc0->base.scratch.runout)
+      batchable = false;
+   nouveau_scratch_done(&nvc0->base);
+
+   if (batchable && !ret)
+      nvc0_batch_add(nvc0);
+   else if (nvc0->draw_batch_active)
+      nvc0_batch_flush_locked(nvc0);
+   else
+      PUSH_KICK(push);
    simple_mtx_unlock(&screen->state_lock);
 }
 
