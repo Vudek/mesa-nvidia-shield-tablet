@@ -240,7 +240,6 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
                              const struct pipe_resource *template)
 {
    struct tegra_screen *screen = to_tegra_screen(pscreen);
-   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
    struct tegra_resource *resource;
    int err;
 
@@ -259,12 +258,20 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
     * resource (e.g. using gbm_bo_get_modifier()) before handing it to the
     * framebuffer creation API (such as the DRM_IOCTL_MODE_ADDFB2 IOCTL).
     */
-   if (template->bind & PIPE_BIND_SCANOUT)
-      modifier = DRM_FORMAT_MOD_LINEAR;
+   if (template->bind & PIPE_BIND_SCANOUT) {
+      const uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
 
-   resource->gpu = screen->gpu->resource_create_with_modifiers(screen->gpu,
-                                                               template,
-                                                               &modifier, 1);
+      resource->gpu =
+         screen->gpu->resource_create_with_modifiers(screen->gpu, template,
+                                                     &modifier, 1);
+   } else {
+      /*
+       * Don't pass DRM_FORMAT_MOD_INVALID as a modifier instead. The GPU
+       * driver then picks one, but these can only describe uncompressed 2D
+       * images without mipmaps.
+       */
+      resource->gpu = screen->gpu->resource_create(screen->gpu, template);
+   }
    if (!resource->gpu)
       goto free;
 
