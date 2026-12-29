@@ -1503,12 +1503,16 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
 
          free(mod_reply);
       }
+      /* An X server that doesn't list modifiers imports the buffer without
+       * one, and then uses the layout that the kernel has for it.
+       */
       buffer->image = dri_create_image(draw->dri_screen_render_gpu,
                                        width, height, format,
                                        modifiers, count,
                                        __DRI_IMAGE_USE_SHARE |
                                        __DRI_IMAGE_USE_SCANOUT |
                                        __DRI_IMAGE_USE_BACKBUFFER |
+                                       __DRI_IMAGE_USE_IMPLICIT_LAYOUT |
                                        (draw->is_protected_content ?
                                         __DRI_IMAGE_USE_PROTECTED : 0),
                                        buffer);
