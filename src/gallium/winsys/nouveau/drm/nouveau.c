@@ -1307,6 +1307,7 @@ nouveau_bufctx_refn(struct nouveau_bufctx *bctx, int bin,
    pref->base.bo = bo;
    pref->base.flags = flags;
    pref->base.packet = 0;
+   pref->base.priv = NULL;
 
    list_addtail(&pref->base.thead, &bctx->pending);
    pref->bufctx = bctx;
@@ -1318,23 +1319,31 @@ nouveau_bufctx_refn(struct nouveau_bufctx *bctx, int bin,
 
 struct nouveau_bufref *
 nouveau_bufctx_refn_unique(struct nouveau_bufctx *bctx, int bin,
-                           struct nouveau_bo *bo, uint32_t flags, bool *is_new)
+                           struct nouveau_bo *bo, uint32_t flags, void *priv)
 {
    struct nouveau_bufctx_priv *pctx = nouveau_bufctx(bctx);
    struct nouveau_bufbin_priv *pbin = &pctx->bins[bin];
 
    for (struct nouveau_bufref_priv *pref = pbin->list; pref; pref = pref->next) {
-      if (pref->base.bo == bo && pref->base.packet == 0) {
+      /* Small buffers share a bo, but each of them needs its own reference,
+       * because the fences are per buffer. */
+      if (pref->base.bo == bo && pref->base.priv == priv &&
+          pref->base.packet == 0) {
+         /* The list of the submission and the fences need the new flags too. */
+         if (flags & ~pref->base.flags) {
+            list_del(&pref->base.thead);
+            list_addtail(&pref->base.thead, &bctx->pending);
+         }
          pref->base.flags |= flags;
-         if (is_new)
-            *is_new = false;
          return &pref->base;
       }
    }
 
    struct nouveau_bufref *ref = nouveau_bufctx_refn(bctx, bin, bo, flags);
-   if (is_new)
-      *is_new = ref != NULL;
+   if (ref) {
+      ref->priv = priv;
+      ref->priv_data = 0;
+   }
    return ref;
 }
 

@@ -19,29 +19,18 @@ static inline void
 nv50_add_bufctx_resident_bo(struct nouveau_bufctx *bufctx, int bin,
                             unsigned flags, struct nouveau_bo *bo)
 {
-   bool is_new;
-   struct nouveau_bufref *ref =
-      nouveau_bufctx_refn_unique(bufctx, bin, bo, flags, &is_new);
-   if (ref && is_new)
-      ref->priv = NULL;
+   nouveau_bufctx_refn_unique(bufctx, bin, bo, flags, NULL);
 }
 
 static inline void
 nvc0_add_resident(struct nouveau_bufctx *bufctx, int bin,
                   struct nv04_resource *res, unsigned flags)
 {
-   bool is_new;
    struct nouveau_bufref *ref =
       nouveau_bufctx_refn_unique(bufctx, bin, res->bo, flags | res->domain,
-                                 &is_new);
-   if (!ref)
-      return;
-   if (is_new || !ref->priv) {
-      ref->priv = res;
-      ref->priv_data = flags;
-   } else if (ref->priv == res) {
+                                 res);
+   if (ref)
       ref->priv_data |= flags;
-   }
 }
 
 #define BCTX_REFN_bo(ctx, bin, fl, bo) \
