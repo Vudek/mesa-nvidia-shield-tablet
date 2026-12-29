@@ -2832,6 +2832,8 @@ _mesa_renderbuffer_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,
    }
    else {
       /* Probably ran out of memory - clear the fields */
+      _mesa_error(ctx, GL_OUT_OF_MEMORY, "glRenderbufferStorage(%dx%d)",
+                  width, height);
       rb->Width = 0;
       rb->Height = 0;
       rb->Format = MESA_FORMAT_NONE;
