@@ -710,6 +710,15 @@ int TargetNVC0::getFreeGPRs(int used) const
 
 bool TargetNVC0::canDualIssue(const Instruction *a, const Instruction *b) const
 {
+   // Check that a and b don't write to the same registers, nor that b reads
+   // anything that a writes.
+   return canDualIssueIndependent(a, b) &&
+      a->canCommuteDefDef(b) && a->canCommuteDefSrc(b);
+}
+
+bool TargetNVC0::canDualIssueIndependent(const Instruction *a,
+                                         const Instruction *b) const
+{
    const OpClass clA = operationClass[a->op];
    const OpClass clB = operationClass[b->op];
 
@@ -717,11 +726,6 @@ bool TargetNVC0::canDualIssue(const Instruction *a, const Instruction *b) const
       // not texturing
       // not if the 2nd instruction isn't necessarily executed
       if (clA == OPCLASS_TEXTURE || clA == OPCLASS_FLOW)
-         return false;
-
-      // Check that a and b don't write to the same sources, nor that b reads
-      // anything that a writes.
-      if (!a->canCommuteDefDef(b) || !a->canCommuteDefSrc(b))
          return false;
 
       // anything with MOV

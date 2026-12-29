@@ -62,6 +62,8 @@ public:
    virtual bool mayPredicate(const Instruction *, const Value *) const;
 
    virtual bool canDualIssue(const Instruction *, const Instruction *) const;
+   // The same for instructions that don't use each other's results.
+   bool canDualIssueIndependent(const Instruction *, const Instruction *) const;
    virtual int getLatency(const Instruction *) const;
    virtual int getThroughput(const Instruction *) const;
 

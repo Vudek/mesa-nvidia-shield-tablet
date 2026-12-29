@@ -3020,8 +3020,8 @@ class SchedDataCalculator : public Pass
 {
 public:
    SchedDataCalculator(const Target *targ) : score(NULL), prevData(0),
-      prevOp(OP_NOP), targ(targ), reorder(false), track(false),
-      strict(false) { }
+      prevOp(OP_NOP), targ(static_cast<const TargetNVC0 *>(targ)),
+      reorder(false), track(false), strict(false) { }
 
    bool calculate(Function *, bool reorder);
 
@@ -3165,7 +3165,7 @@ private:
    int prevData;
    operation prevOp;
 
-   const Target *targ;
+   const TargetNVC0 *targ;
 
    bool reorder; // choose the order of the instructions
    bool track; // record WAR & WAW, for blocks that were reordered
@@ -3215,20 +3215,30 @@ private:
 
    bool canMove(const Instruction *) const;
    void buildGraph(Region&, TexRegs) const;
-   enum Priority { HEIGHT, PAIR_HEIGHT, PAIR_ORIGINAL, PRIORITY_COUNT };
-   void scheduleRegion(const Region&, Priority, Issue&,
+   // How to choose between the instructions that could be next. None of them is
+   // the best for all shaders, so try them all.
+   struct Heuristic
+   {
+      bool pair; // prefer instructions that others can be dual-issued with
+      bool height; // then the longest chain of results, else the first one
+      bool moveTexbars;
+   };
+   static const Heuristic heuristics[];
+   void scheduleRegion(const Region&, const Heuristic&, Issue&,
                        std::vector<Instruction *>& order);
    static int getWarpsPerScheduler(const Program *);
    void scheduleBlock(BasicBlock *);
 
    void commitInsn(const Instruction *, int cycle);
    int calcDelay(const Instruction *, int cycle) const;
+   int calcDelay(const Instruction *, int regsReady, int cycle) const;
+   int getRegsReady(const Instruction *) const;
    void setDelay(Instruction *, int delay, Instruction *next);
 
    void recordWr(const Value *, const int ready);
    void recordAccess(const Value *, const int ready); // for checkWr()
-   void checkRd(const Value *, int cycle, int& delay) const;
-   void checkWr(const Value *, int cycle, int& delay) const;
+   void checkRd(const Value *, int& ready) const;
+   void checkWr(const Value *, int& ready) const;
 
    int getCycles(const Instruction *, int origDelay) const;
 };
@@ -3555,18 +3565,23 @@ SchedDataCalculator::issue(Issue& to, Instruction *insn)
       to.texs.push_back(to.time());
 }
 
-// List scheduling: always issue an instruction that can start first. If there
-// are several, with PAIR_* prefer one that others can be dual-issued with, and
-// then the one with the longest chain of results that depend on it, or the one
-// that came first.
+const SchedDataCalculator::Heuristic SchedDataCalculator::heuristics[] = {
+   { false, true, true },
+   { true, true, true },
+   { true, false, true },
+   { true, true, false },
+};
+
+// List scheduling: always issue an instruction that can start first, and let
+// the heuristic decide if there are several.
 void
 SchedDataCalculator::scheduleRegion(const Region& region,
-                                    Priority priority, Issue& to,
+                                    const Heuristic& heuristic, Issue& to,
                                     std::vector<Instruction *>& order)
 {
    const std::vector<Instruction *>& insns = region.insns;
    const std::vector<Node>& nodes = region.nodes;
-   std::vector<int> ready, delays, preds;
+   std::vector<int> ready, delays, preds, regsReady;
 
    if (nodes.empty()) {
       for (Instruction *insn : insns) {
@@ -3576,11 +3591,16 @@ SchedDataCalculator::scheduleRegion(const Region& region,
       return;
    }
 
+   // Everything that touches the registers of an instruction that is ready was
+   // issued before it, or depends on it. So this can't change any more.
+   regsReady.resize(nodes.size());
    preds.reserve(nodes.size());
    for (int i = 0; i < (int)insns.size(); ++i) {
       preds.push_back(nodes[i].preds);
-      if (!nodes[i].preds)
+      if (!nodes[i].preds) {
          ready.push_back(i);
+         regsReady[i] = getRegsReady(insns[i]);
+      }
    }
 
    while (!ready.empty()) {
@@ -3589,7 +3609,7 @@ SchedDataCalculator::scheduleRegion(const Region& region,
 
       delays.resize(ready.size());
       for (int n = 0; n < (int)ready.size(); ++n)
-         delays[n] = calcDelay(insns[ready[n]], to.cycle);
+         delays[n] = calcDelay(insns[ready[n]], regsReady[ready[n]], to.cycle);
 
       for (int n = 0; n < (int)ready.size(); ++n) {
          const Instruction *insn = insns[ready[n]];
@@ -3609,10 +3629,10 @@ SchedDataCalculator::scheduleRegion(const Region& region,
             continue;
 
          // Limit this, a block can have thousands of instructions.
-         if (priority != HEIGHT && start)
+         if (heuristic.pair && start)
             for (int m = 0; !pair && m < MIN2((int)ready.size(), 32); ++m)
                pair = m != n && delays[m] < start &&
-                      targ->canDualIssue(insn, insns[ready[m]]);
+                      targ->canDualIssueIndependent(insn, insns[ready[m]]);
 
          if (best >= 0 && start == bestStart) {
             const int h = nodes[ready[n]].height;
@@ -3622,7 +3642,7 @@ SchedDataCalculator::scheduleRegion(const Region& region,
                if (bestPair)
                   continue;
             } else
-            if (priority != PAIR_ORIGINAL && h != bestH) {
+            if (heuristic.height && h != bestH) {
                if (h < bestH)
                   continue;
             } else
@@ -3642,8 +3662,10 @@ SchedDataCalculator::scheduleRegion(const Region& region,
       issue(to, insns[i]);
       order.push_back(insns[i]);
       for (int succ : nodes[i].succs)
-         if (!--preds[succ])
+         if (!--preds[succ]) {
             ready.push_back(succ);
+            regsReady[succ] = getRegsReady(insns[succ]);
+         }
    }
 }
 
@@ -3674,13 +3696,6 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
    if (insns.size() < 3)
       return;
 
-   for (Instruction *insn : insns)
-      issue(bestIssue, insn);
-   bestReady = score->getLatestRd();
-
-   for (const Instruction *insn : insns)
-      texbars |= insn->op == OP_TEXBAR;
-
    // Every instruction that has to stay in its place starts a new region.
    auto findRegions = [&](std::vector<Region>& regions, bool moveTexbars) {
       TexRegs regs = texRegs[bb->getId()];
@@ -3705,13 +3720,24 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
    };
    std::vector<Region> regions, fixedTexbars;
    findRegions(regions, true);
+   if (std::all_of(regions.begin(), regions.end(),
+                   [](const Region& region) { return region.nodes.empty(); }))
+      return;
+
+   for (const Instruction *insn : insns)
+      texbars |= insn->op == OP_TEXBAR;
    // The order is only a heuristic, so more freedom isn't always better.
    if (texbars)
       findRegions(fixedTexbars, false);
 
+   for (Instruction *insn : insns)
+      issue(bestIssue, insn);
+   bestReady = score->getLatestRd();
+
    strict = true;
-   for (int p = 0; p < PRIORITY_COUNT + texbars; ++p) {
-      const Priority priority = p < PRIORITY_COUNT ? (Priority)p : PAIR_HEIGHT;
+   for (const Heuristic& heuristic : heuristics) {
+      if (!heuristic.moveTexbars && !texbars)
+         continue;
       Issue to = {};
       size_t pos = 0;
 
@@ -3720,8 +3746,9 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       prevOp = savedOp;
 
       order.clear();
-      for (const Region& region : p < PRIORITY_COUNT ? regions : fixedTexbars) {
-         scheduleRegion(region, priority, to, order);
+      for (const Region& region :
+           heuristic.moveTexbars ? regions : fixedTexbars) {
+         scheduleRegion(region, heuristic, to, order);
          pos += region.insns.size();
          if (pos == insns.size())
             break;
@@ -3864,19 +3891,34 @@ SchedDataCalculator::visit(BasicBlock *bb)
 }
 
 #define NVE4_MAX_ISSUE_DELAY 0x1f
+// The cycle in which all registers that the instruction uses are ready.
 int
-SchedDataCalculator::calcDelay(const Instruction *insn, int cycle) const
+SchedDataCalculator::getRegsReady(const Instruction *insn) const
 {
-   int delay = 0, ready = cycle;
+   int ready = 0;
 
    for (int s = 0; insn->srcExists(s); ++s)
-      checkRd(insn->getSrc(s), cycle, delay);
+      checkRd(insn->getSrc(s), ready);
    // WAR & WAW don't seem to matter in the order that the shader had, but NAK
    // waits for them. We could have moved such instructions closer, so do the
    // same, except for arithmetic, where code always had WAR without a delay.
    if (strict)
       for (int d = 0; insn->defExists(d); ++d)
-         checkWr(insn->getDef(d), cycle, delay);
+         checkWr(insn->getDef(d), ready);
+   return ready;
+}
+
+int
+SchedDataCalculator::calcDelay(const Instruction *insn, int cycle) const
+{
+   return calcDelay(insn, getRegsReady(insn), cycle);
+}
+
+int
+SchedDataCalculator::calcDelay(const Instruction *insn, int regsReady,
+                               int cycle) const
+{
+   int ready = cycle;
 
    switch (Target::getOpClass(insn->op)) {
    case OPCLASS_SFU:
@@ -3901,10 +3943,10 @@ SchedDataCalculator::calcDelay(const Instruction *insn, int cycle) const
    if (Target::getOpClass(insn->op) != OPCLASS_TEXTURE)
       ready = MAX2(ready, score->res.tex);
 
-   delay = MAX2(delay, ready - cycle);
+   ready = MAX2(ready, regsReady);
 
    // if can issue next cycle, delay is 0, not 1
-   return MIN2(delay - 1, NVE4_MAX_ISSUE_DELAY);
+   return MIN2(ready - cycle - 1, NVE4_MAX_ISSUE_DELAY);
 }
 
 void
@@ -3958,9 +4000,8 @@ SchedDataCalculator::commitInsn(const Instruction *insn, int cycle)
 }
 
 void
-SchedDataCalculator::checkRd(const Value *v, int cycle, int& delay) const
+SchedDataCalculator::checkRd(const Value *v, int& ready) const
 {
-   int ready = cycle;
    int a, b;
 
    switch (v->reg.file) {
@@ -3991,14 +4032,11 @@ SchedDataCalculator::checkRd(const Value *v, int cycle, int& delay) const
       assert(0);
       break;
    }
-   if (cycle < ready)
-      delay = MAX2(delay, ready - cycle);
 }
 
 void
-SchedDataCalculator::checkWr(const Value *v, int cycle, int& delay) const
+SchedDataCalculator::checkWr(const Value *v, int& ready) const
 {
-   int ready = cycle;
    int a, b;
 
    switch (v->reg.file) {
@@ -4016,8 +4054,6 @@ SchedDataCalculator::checkWr(const Value *v, int cycle, int& delay) const
       ready = MAX2(ready, score->wr.c);
       break;
    }
-   if (cycle < ready)
-      delay = MAX2(delay, ready - cycle);
 }
 
 void
