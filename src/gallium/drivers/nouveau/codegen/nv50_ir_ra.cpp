@@ -177,10 +177,10 @@ RegisterSet::testOccupy(DataFile f, int32_t reg, unsigned int size)
 class RegisterUses
 {
 public:
-   static constexpr int MAX_DISTANCE = 16; // further away is as good
-
-   void init(int regs, int length)
+   // Anything further away than maxDistance (up to 32) is as good.
+   void init(int regs, int length, int maxDistance)
    {
+      max = maxDistance;
       stride = length / 32 + 2;
       data.assign(regs * stride, 0);
    }
@@ -193,18 +193,19 @@ public:
       }
    }
 
-   // up to MAX_DISTANCE
+   int getMaxDistance() const { return max; }
+
+   // up to getMaxDistance()
    int distance(int reg, int count, const Interval& livei) const
    {
       uint32_t before = 0, after = 0;
 
       for (; count > 0; --count, ++reg) {
-         before |= window(reg, livei.begin() - MAX_DISTANCE + 1);
+         before |= window(reg, livei.begin() - max + 1);
          after |= window(reg, livei.end());
       }
-      return MIN2(before ? MAX_DISTANCE - (int)util_last_bit(before)
-                         : MAX_DISTANCE,
-                  after ? ffs(after) - 1 : MAX_DISTANCE);
+      return MIN2(before ? max - (int)util_last_bit(before) : max,
+                  after ? ffs(after) - 1 : max);
    }
 
 private:
@@ -213,18 +214,19 @@ private:
       data[reg * stride + pos / 32] |= 1u << (pos % 32);
    }
 
-   // MAX_DISTANCE bits from pos on
+   // max bits from pos on
    inline uint32_t window(int reg, int pos) const
    {
       if (pos < 0)
-         return (window(reg, 0) << -pos) & ((1u << MAX_DISTANCE) - 1);
+         return (window(reg, 0) << -pos) & u_bit_consecutive(0, max);
       const uint32_t *const w = &data[reg * stride + pos / 32];
       const uint64_t bits = w[0] | (uint64_t)w[1] << 32;
-      return (bits >> (pos % 32)) & ((1u << MAX_DISTANCE) - 1);
+      return (bits >> (pos % 32)) & u_bit_consecutive(0, max);
    }
 
    std::vector<uint32_t> data;
    int stride;
+   int max;
 };
 
 class RegAlloc
@@ -1499,7 +1501,7 @@ GCRA::spreadRegister(RIG_Node *node, int limit)
       if (distance > best) {
          best = distance;
          node->reg = reg;
-         if (distance == RegisterUses::MAX_DISTANCE)
+         if (distance == uses.getMaxDistance())
             break;
       }
    }
@@ -1573,60 +1575,61 @@ GCRA::selectRegisters(ArrayList& insns)
    const int fixedGPR = regs.getMaxAssigned(FILE_GPR);
    const bool mayReorder = targ->mayReorder(prog);
    std::vector<uint32_t> order;
-   bool done = false;
 
    INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nSELECT phase\n");
 
    for (; !stack.empty(); stack.pop())
       order.push_back(stack.top());
 
-   // Returns false if the values don't fit
-   auto trySpread = [&](int usedGPR) {
-      const int limit =
-         targ->getFreeGPRs(MAX2(usedGPR, prog->maxGPR) + 1);
-      int length = 0;
+   if (!colorNodes(order, 0))
+      return false;
 
+   if (mayReorder) {
+      const int usedGPR = regs.getMaxAssigned(FILE_GPR);
+      const int limit = targ->getFreeGPRs(MAX2(usedGPR, prog->maxGPR) + 1);
+      std::vector<int32_t> packed;
+      int length = 0;
+      bool done = false;
+
+      for (const uint32_t id : order)
+         packed.push_back(nodes[id].reg);
       for (unsigned int i = 0; i < nodeCount; ++i)
          if (!nodes[i].livei.isEmpty())
             length = MAX2(length, nodes[i].livei.end());
-      uses.init(limit, length);
-      for (unsigned int i = 0; i < nodeCount; ++i) {
-         const RIG_Node *n = &nodes[i];
-         if (n->reg >= 0 && n->f == FILE_GPR && n->colors &&
-             !n->livei.isEmpty())
-            uses.add(n->reg, n->colors, n->livei);
-      }
-      return colorNodes(order, limit);
-   };
-   auto clear = [&]() {
-      for (const uint32_t id : order)
-         nodes[id].reg = -1;
-      mustSpill.clear();
-      regs.setMaxAssigned(FILE_GPR, fixedGPR);
-   };
 
-   if (mayReorder) {
+      // Large values need aligned registers, so they are first. The others are
+      // in the order of the program, so that each one can take the register
+      // that hasn't been used for the longest time.
+      std::vector<uint32_t> spreadOrder(order);
+      std::stable_sort(spreadOrder.begin(), spreadOrder.end(),
+                       [&](uint32_t a, uint32_t b) {
+         const RIG_Node *nA = &nodes[a], *nB = &nodes[b];
+         return nA->colors != nB->colors ?
+                nA->colors > nB->colors :
+                nA->livei.begin() < nB->livei.begin();
+      });
+
       findCopies(insns);
-      done = trySpread(fixedGPR);
-      if (!done)
-         clear();
-   }
-   if (!done) {
-      if (!colorNodes(order, 0))
-         return false;
-      const int usedGPR = regs.getMaxAssigned(FILE_GPR);
 
-      if (mayReorder && targ->getFreeGPRs(usedGPR + 1) >
-                        targ->getFreeGPRs(fixedGPR + 1)) {
-         std::vector<int32_t> packed;
+      // The smaller the distance, the more likely all values fit.
+      for (int distance = 32; !done && distance >= 4;
+           distance = distance * 3 / 4) {
          for (const uint32_t id : order)
-            packed.push_back(nodes[id].reg);
-         clear();
-         if (!trySpread(usedGPR)) {
-            for (size_t i = 0; i < order.size(); ++i)
-               nodes[order[i]].reg = packed[i];
-            regs.setMaxAssigned(FILE_GPR, usedGPR);
+            nodes[id].reg = -1;
+         regs.setMaxAssigned(FILE_GPR, fixedGPR);
+         uses.init(limit, length, distance);
+         for (unsigned int i = 0; i < nodeCount; ++i) {
+            const RIG_Node *n = &nodes[i];
+            if (n->reg >= 0 && n->f == FILE_GPR && n->colors &&
+                !n->livei.isEmpty())
+               uses.add(n->reg, n->colors, n->livei);
          }
+         done = colorNodes(spreadOrder, limit);
+      }
+      if (!done) {
+         for (size_t i = 0; i < order.size(); ++i)
+            nodes[order[i]].reg = packed[i];
+         regs.setMaxAssigned(FILE_GPR, usedGPR);
       }
    }
 
