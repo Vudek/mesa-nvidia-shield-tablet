@@ -53,12 +53,8 @@ tegra_draw_vbo(struct pipe_context *pcontext,
                const struct pipe_draw_start_count_bias *draws,
                unsigned num_draws)
 {
-   if (num_draws > 1) {
-      util_draw_multi(pcontext, pinfo, drawid_offset, pindirect, draws, num_draws);
-      return;
-   }
-
-   if (!pindirect && (!draws[0].count || !pinfo->instance_count))
+   if (!pindirect && (!pinfo->instance_count ||
+                      (num_draws == 1 && !draws[0].count)))
       return;
 
    struct tegra_context *context = to_tegra_context(pcontext);
