@@ -571,9 +571,7 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
       }
 
       for (s = 0; s < 6; ++s) {
-         for (i = 0; i < NVC0_MAX_PIPE_CONSTBUFS; ++i) {
-            if (!(nvc0->constbuf_valid[s] & (1 << i)))
-               continue;
+         u_foreach_bit(i, nvc0->constbuf_valid[s]) {
             if (!nvc0->constbuf[s][i].user &&
                 nvc0->constbuf[s][i].u.buf == res) {
                nvc0->constbuf_dirty[s] |= 1 << i;
@@ -591,7 +589,7 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
       }
 
       for (s = 0; s < 6; ++s) {
-         for (i = 0; i < NVC0_MAX_BUFFERS; ++i) {
+         u_foreach_bit(i, nvc0->buffers_valid[s]) {
             if (nvc0->buffers[s][i].buffer == res) {
                nvc0->buffers_dirty[s] |= 1 << i;
                if (unlikely(s == 5)) {
@@ -608,7 +606,7 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
       }
 
       for (s = 0; s < 6; ++s) {
-         for (i = 0; i < NVC0_MAX_IMAGES; ++i) {
+         u_foreach_bit(i, nvc0->images_valid[s]) {
             if (nvc0->images[s][i].resource == res) {
                nvc0->images_dirty[s] |= 1 << i;
                if (unlikely(s == 5)) {
@@ -618,9 +616,9 @@ nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
                   nvc0->dirty_3d |= NVC0_NEW_3D_SURFACES;
                   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_SUF);
                }
+               if (!--ref)
+                  return ref;
             }
-            if (!--ref)
-               return ref;
          }
       }
    }
