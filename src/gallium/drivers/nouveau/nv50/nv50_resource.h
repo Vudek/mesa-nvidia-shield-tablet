@@ -55,7 +55,7 @@ struct nv50_memobj {
 struct nv50_miptree {
    struct nv04_resource base;
    struct nv50_miptree_level level[NV50_MAX_TEXTURE_LEVELS];
-   uint32_t total_size;
+   uint64_t total_size;
    uint32_t layer_stride;
    bool layout_3d; /* true if layer count varies with mip level */
    uint8_t ms_x;      /* log2 of number of samples in x/y dimension */
