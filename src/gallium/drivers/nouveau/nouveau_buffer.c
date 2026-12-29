@@ -475,6 +475,52 @@ nouveau_buffer_should_discard(struct nv04_resource *buf, unsigned usage)
    return buf->mm && nouveau_buffer_busy(buf, PIPE_MAP_WRITE);
 }
 
+/* Maps a buffer while another thread may be using the context and drawing with
+ * the buffer. So this can't touch the context or its pushbuf, and nothing of
+ * the buffer that draws use, except for what never changes after its creation.
+ * glthread uploads user arrays this way.
+ */
+static void *
+nouveau_buffer_map_thread_safe(struct nouveau_context *nv,
+                               struct nv04_resource *buf, unsigned usage,
+                               const struct pipe_box *box,
+                               struct pipe_transfer **ptransfer)
+{
+   assert(usage & PIPE_MAP_UNSYNCHRONIZED);
+   assert(!(usage & PIPE_MAP_READ));
+
+   /* Other buffers need a staging buffer that is copied by the GPU, or the
+    * vertex cache flushed when they are unmapped. This is what draws do for
+    * coherent buffers, which also never move to another domain.
+    */
+   if (!(buf->base.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT))
+      return NULL;
+   assert(buf->domain == NOUVEAU_BO_GART);
+
+   struct nouveau_transfer *tx = MALLOC_STRUCT(nouveau_transfer);
+   if (!tx)
+      return NULL;
+   nouveau_buffer_transfer_init(tx, &buf->base, box, usage);
+
+   /* This doesn't wait, so it doesn't need the client. */
+   if (BO_MAP(nv->screen, buf->bo, 0, NULL)) {
+      FREE(tx);
+      return NULL;
+   }
+
+   /* Draws read the buffer while it's still mapped, so its range is valid from
+    * now on. util_range_add() only takes the lock if there are more contexts.
+    */
+   simple_mtx_lock(&buf->valid_buffer_range.write_mutex);
+   buf->valid_buffer_range.start = MIN2(buf->valid_buffer_range.start, box->x);
+   buf->valid_buffer_range.end = MAX2(buf->valid_buffer_range.end,
+                                      box->x + box->width);
+   simple_mtx_unlock(&buf->valid_buffer_range.write_mutex);
+
+   *ptransfer = &tx->base;
+   return (uint8_t *)buf->bo->map + buf->offset + box->x;
+}
+
 /* Returns a pointer to a memory area representing a window into the
  * resource's data.
  *
@@ -507,6 +553,9 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
 {
    struct nouveau_context *nv = nouveau_context(pipe);
    struct nv04_resource *buf = nv04_resource(resource);
+
+   if (usage & PIPE_MAP_THREAD_SAFE)
+      return nouveau_buffer_map_thread_safe(nv, buf, usage, box, ptransfer);
 
    if (nv->flush_batch) {
       /* Most maps don't have to submit the draws before them:
@@ -759,6 +808,14 @@ nouveau_buffer_transfer_unmap(struct pipe_context *pipe,
 {
    struct nouveau_context *nv = nouveau_context(pipe);
    struct nv04_resource *buf = nv04_resource(transfer->resource);
+
+   /* The rest was done by nouveau_buffer_map_thread_safe(). Another thread may
+    * be using the context and the buffer.
+    */
+   if (transfer->usage & PIPE_MAP_THREAD_SAFE) {
+      FREE(nouveau_transfer(transfer));
+      return;
+   }
 
    if (buf->status & NOUVEAU_BUFFER_STATUS_USER_PTR)
       return nouveau_user_ptr_transfer_unmap(pipe, transfer);
