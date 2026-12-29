@@ -316,6 +316,31 @@ nvc0_hw_end_query(struct nvc0_context *nvc0, struct nvc0_query *q)
    simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
+/* Waits for the result of a query while the caller has state_lock, which has to
+ * be outside of a batch. Then waiting for the fence is enough: it submits the
+ * pushbuf if necessary, even if that doesn't emit the fence because a draw is
+ * being recorded.
+ */
+bool
+nvc0_hw_query_wait_locked(struct nvc0_context *nvc0, struct nvc0_query *q)
+{
+   struct nvc0_hw_query *hq = nvc0_hw_query(q);
+
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
+   assert(!nvc0->draw_batch_active);
+
+   if (hq->state != NVC0_HW_QUERY_STATE_READY)
+      nvc0_hw_query_update(nvc0->base.client, q);
+
+   if (hq->state != NVC0_HW_QUERY_STATE_READY) {
+      if (!nouveau_fence_wait(hq->fence, &nvc0->base.debug))
+         return false;
+      NOUVEAU_DRV_STAT(&nvc0->screen->base, query_sync_count, 1);
+      hq->state = NVC0_HW_QUERY_STATE_READY;
+   }
+   return true;
+}
+
 static bool
 nvc0_hw_get_query_result(struct nvc0_context *nvc0, struct nvc0_query *q,
                          bool wait, union pipe_query_result *result)

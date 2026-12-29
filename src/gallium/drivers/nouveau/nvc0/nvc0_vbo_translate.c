@@ -610,11 +610,11 @@ nvc0_push_vbo(struct nvc0_context *nvc0, const struct pipe_draw_info *info,
          struct nvc0_query *q;
          targ = nvc0_so_target(indirect->count_from_stream_output);
          q = nvc0_query(targ->pq);
-         /* These draws aren't batched. state_lock is held, so submit the query
-          * here instead of in get_query_result(), which would lock again. */
-         if (nvc0_hw_query(q)->fence->state < NOUVEAU_FENCE_STATE_FLUSHED)
-            PUSH_KICK(nvc0->base.pushbuf);
-         q->funcs->get_query_result(nvc0, q, true, (void *)&vert_count);
+         /* state_lock is held, but get_query_result() takes it to submit the
+          * query. So wait first, then there is nothing left to submit. */
+         vert_count = 0;
+         if (nvc0_hw_query_wait_locked(nvc0, q))
+            q->funcs->get_query_result(nvc0, q, true, (void *)&vert_count);
          vert_count /= targ->stride;
       }
       ctx.idxbuf = NULL; /* shut up warnings */
