@@ -5473,12 +5473,12 @@ extern simple_mtx_t nir_print_lock;
 #define _NIR_LOOP_PASS(progress, idempotent, skip, nir, pass, ...)   \
 do {                                                                 \
    bool nir_loop_pass_progress = false;                              \
-   if (!_mesa_set_search(skip, (void (*)())&pass))                   \
+   if (!_mesa_set_search(skip, (const void *)&pass))                 \
       NIR_PASS(nir_loop_pass_progress, nir, pass, ##__VA_ARGS__);    \
    if (nir_loop_pass_progress)                                       \
       _mesa_set_clear(skip, NULL);                                   \
    if (idempotent || !nir_loop_pass_progress)                        \
-      _mesa_set_add(skip, (void (*)())&pass);                        \
+      _mesa_set_add(skip, (const void *)&pass);                      \
    UNUSED bool _ = false;                                            \
    progress |= nir_loop_pass_progress;                               \
 } while (0)
