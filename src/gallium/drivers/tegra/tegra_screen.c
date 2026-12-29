@@ -642,17 +642,6 @@ tegra_screen_get_dmabuf_modifier_planes(struct pipe_screen *pscreen,
       util_format_get_num_planes(format);
 }
 
-static struct pipe_memory_object *
-tegra_screen_memobj_create_from_handle(struct pipe_screen *pscreen,
-                                       struct winsys_handle *handle,
-                                       bool dedicated)
-{
-   struct tegra_screen *screen = to_tegra_screen(pscreen);
-
-   return screen->gpu->memobj_create_from_handle(screen->gpu, handle,
-                                                 dedicated);
-}
-
 static int
 tegra_screen_get_fd(struct pipe_screen *pscreen)
 {
@@ -731,9 +720,10 @@ tegra_screen_create(int fd)
    screen->base.query_dmabuf_modifiers = tegra_screen_query_dmabuf_modifiers;
    screen->base.is_dmabuf_modifier_supported = tegra_screen_is_dmabuf_modifier_supported;
    screen->base.get_dmabuf_modifier_planes = tegra_screen_get_dmabuf_modifier_planes;
-   screen->base.memobj_create_from_handle = tegra_screen_memobj_create_from_handle;
 
    memcpy((void *)&screen->base.caps, &screen->gpu->caps, sizeof(screen->base.caps));
+   /* the resources that are created from these aren't wrapped */
+   ((struct pipe_caps *)&screen->base.caps)->memobj = false;
    memcpy((void *)screen->base.shader_caps, screen->gpu->shader_caps, sizeof(screen->base.shader_caps));
    memcpy((void *)&screen->base.compute_caps, &screen->gpu->compute_caps, sizeof(screen->base.compute_caps));
    memcpy((void *)&screen->base.nir_options, &screen->gpu->nir_options, sizeof(screen->base.nir_options));
