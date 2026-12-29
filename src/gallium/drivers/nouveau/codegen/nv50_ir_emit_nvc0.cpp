@@ -3221,6 +3221,7 @@ private:
    {
       bool pair; // prefer instructions that others can be dual-issued with
       bool height; // then the longest chain of results, else the first one
+      int slotCost; // how many cycles later a pair may start
       bool moveTexbars;
    };
    static const Heuristic heuristics[];
@@ -3566,10 +3567,13 @@ SchedDataCalculator::issue(Issue& to, Instruction *insn)
 }
 
 const SchedDataCalculator::Heuristic SchedDataCalculator::heuristics[] = {
-   { false, true, true },
-   { true, true, true },
-   { true, false, true },
-   { true, true, false },
+   { false, true, 0, true },
+   { true, true, 0, true },
+   { true, false, 0, true },
+   { true, true, 0, false },
+   { true, true, 2, true },
+   { true, true, 4, true },
+   { true, true, 8, true },
 };
 
 // List scheduling: always issue an instruction that can start first, and let
@@ -3629,11 +3633,16 @@ SchedDataCalculator::scheduleRegion(const Region& region,
             continue;
 
          // Limit this, a block can have thousands of instructions.
-         if (heuristic.pair && start)
+         if (heuristic.pair && start) {
             for (int m = 0; !pair && m < MIN2((int)ready.size(), 32); ++m)
                pair = m != n && delays[m] < start &&
                       targ->canDualIssueIndependent(insn, insns[ready[m]]);
+            if (!pair)
+               start += heuristic.slotCost;
+         }
 
+         if (best >= 0 && start > bestStart)
+            continue;
          if (best >= 0 && start == bestStart) {
             const int h = nodes[ready[n]].height;
             const int bestH = nodes[ready[best]].height;
