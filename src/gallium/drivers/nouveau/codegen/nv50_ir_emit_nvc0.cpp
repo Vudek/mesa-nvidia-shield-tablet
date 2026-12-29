@@ -23,6 +23,7 @@
 #include "nv50_ir_target_nvc0.h"
 
 #include <algorithm>
+#include <bitset>
 
 namespace nv50_ir {
 
@@ -3174,12 +3175,24 @@ private:
    bool visit(Function *);
    bool visit(BasicBlock *);
 
+   // A TEX can take hundreds of cycles, this is an estimate for a cache hit.
+   static constexpr int TEX_LATENCY = 100;
+
    // The issue of a sequence of instructions, starting with the current scores
    struct Issue
    {
       Instruction *last;
       int cycle; // when the last instruction was issued
       int slots; // dual-issued instructions share one
+      int texWait; // estimate for all TEXBARs, not included in cycle
+      std::vector<int> texs; // when they were issued, including texWait
+
+      int time() const { return cycle + texWait; }
+      int getWait(const Instruction *texbar) const
+      {
+         const int n = (int)texs.size() - 1 - texbar->subOp;
+         return n < 0 ? 0 : MAX2(texs[n] + TEX_LATENCY - time(), 0);
+      }
    };
    void issue(Issue&, Instruction *);
    struct Node
@@ -3194,8 +3207,14 @@ private:
       std::vector<Instruction *> insns;
       std::vector<Node> nodes; // empty if there is nothing to choose
    };
+   // GPRs that a TEX writes, and that may still need a TEXBAR
+   typedef std::bitset<256> TexRegs;
+   std::vector<TexRegs> texRegs; // at the start of each block, by ID
+   static void updateTexRegs(TexRegs&, const Instruction *);
+   void findTexRegs(const Function *);
+
    bool canMove(const Instruction *) const;
-   void buildGraph(Region&) const;
+   void buildGraph(Region&, TexRegs) const;
    enum Priority { HEIGHT, PAIR_HEIGHT, PAIR_ORIGINAL, PRIORITY_COUNT };
    void scheduleRegion(const Region&, Priority, Issue&,
                        std::vector<Instruction *>& order);
@@ -3301,14 +3320,62 @@ SchedDataCalculator::canMove(const Instruction *insn) const
    case OPCLASS_BITFIELD:
       return true;
    default:
-      // Including TEXBAR: it depends on the number of TEXes before it, and it
-      // doesn't list all the registers that are only safe to use after it.
-      return false;
+      return insn->op == OP_TEXBAR;
    }
 }
 
+// The first instruction that uses a result of a TEX comes after its TEXBAR, so
+// all of the following ones are safe, unless they were conditional.
 void
-SchedDataCalculator::buildGraph(Region& region) const
+SchedDataCalculator::updateTexRegs(TexRegs& regs, const Instruction *insn)
+{
+   auto set = [&](const Value *v, bool val) {
+      if (v->reg.file == FILE_GPR)
+         for (int r = 0; r < MAX2((int)v->reg.size / 4, 1); ++r)
+            regs[(v->reg.data.id + r) & 0xff] = val;
+   };
+
+   if (insn->op == OP_TEXBAR)
+      return;
+   for (int s = 0; insn->predSrc < 0 && insn->srcExists(s); ++s)
+      set(insn->getSrc(s), false);
+   for (int d = 0; insn->defExists(d); ++d)
+      if (insn->predSrc < 0 || isTextureOp(insn->op))
+         set(insn->getDef(d), isTextureOp(insn->op));
+}
+
+void
+SchedDataCalculator::findTexRegs(const Function *func)
+{
+   bool changed;
+
+   texRegs.assign(func->cfg.getSize(), TexRegs());
+   do {
+      changed = false;
+      for (int i = 0; i < func->bbCount; ++i) {
+         const BasicBlock *bb = func->bbArray[i];
+         TexRegs regs = texRegs[bb->getId()];
+         auto add = [&](const BasicBlock *to) {
+            const TexRegs old = texRegs[to->getId()];
+            texRegs[to->getId()] |= regs;
+            changed |= texRegs[to->getId()] != old;
+         };
+
+         for (const Instruction *insn = bb->getFirst(); insn;
+              insn = insn->next)
+            updateTexRegs(regs, insn);
+         for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next())
+            add(BasicBlock::get(ei.getNode()));
+         // the edges don't show if the branches were replaced by predicates
+         if (i + 1 < func->bbCount)
+            add(func->bbArray[i + 1]);
+      }
+   } while (changed);
+}
+
+// @texRegs: at the start of the region
+void
+SchedDataCalculator::buildGraph(Region& region, TexRegs texRegs) const
 {
    const std::vector<Instruction *>& insns = region.insns;
    std::vector<Node>& nodes = region.nodes;
@@ -3321,6 +3388,10 @@ SchedDataCalculator::buildGraph(Region& region) const
    int firstReader[N], lastReader[N];
    std::vector<int> loads;
    int store = -1, tex = -1;
+   // A TEXBAR doesn't list all the registers that are only safe to use after
+   // it. So find it for each register when that is used for the first time.
+   int texbar = -1;
+   int safeAfter[P];
 
    auto range = [&](const Value *v, int& a, int& b) {
       a = b = 0;
@@ -3350,6 +3421,7 @@ SchedDataCalculator::buildGraph(Region& region) const
 
    std::fill(writer, writer + N, -1);
    std::fill(firstReader, firstReader + N, -1);
+   std::fill(safeAfter, safeAfter + P, -1);
 
    nodes.assign(insns.size(), Node());
    for (int i = 0; i < (int)insns.size(); ++i) {
@@ -3358,6 +3430,28 @@ SchedDataCalculator::buildGraph(Region& region) const
       int a, b;
 
       nodes[i].preds = 0;
+
+      if (insn->op == OP_TEXBAR) {
+         // it depends on the number of TEXes before it
+         depend(tex, i);
+         tex = texbar = i;
+      } else {
+         auto use = [&](const Value *v) {
+            if (v->reg.file != FILE_GPR)
+               return;
+            range(v, a, b);
+            for (int r = a; r < b; ++r) {
+               if (texRegs[r])
+                  safeAfter[r] = texbar;
+               depend(safeAfter[r], i);
+            }
+         };
+         for (int s = 0; insn->srcExists(s); ++s)
+            use(insn->getSrc(s));
+         for (int d = 0; insn->defExists(d); ++d)
+            use(insn->getDef(d));
+         updateTexRegs(texRegs, insn);
+      }
 
       for (int s = 0; insn->srcExists(s); ++s) {
          range(insn->getSrc(s), a, b);
@@ -3420,9 +3514,9 @@ SchedDataCalculator::buildGraph(Region& region) const
       const Instruction *insn = insns[i];
       int latency = targ->getLatency(insn);
 
-      // A TEX can take hundreds of cycles, so it should start early.
+      // so it should start early
       if (Target::getOpClass(insn->op) == OPCLASS_TEXTURE)
-         latency += 100;
+         latency += TEX_LATENCY;
       else
       if (insn->defExists(0) && insn->def(0).getFile() != FILE_GPR)
          latency += 4; // see recordWr()
@@ -3453,6 +3547,12 @@ SchedDataCalculator::issue(Issue& to, Instruction *insn)
    }
    commitInsn(insn, to.cycle);
    to.last = insn;
+
+   if (insn->op == OP_TEXBAR)
+      to.texWait += to.getWait(insn);
+   else
+   if (Target::getOpClass(insn->op) == OPCLASS_TEXTURE)
+      to.texs.push_back(to.time());
 }
 
 // List scheduling: always issue an instruction that can start first. If there
@@ -3500,6 +3600,10 @@ SchedDataCalculator::scheduleRegion(const Region& region,
          if (to.last && delays[n] < 0 && prevData != 0x04 &&
              targ->canDualIssue(to.last, insn))
             start = 0;
+
+         // do everything else while the TEX is running
+         if (insn->op == OP_TEXBAR)
+            start = MAX2(start, to.getWait(insn));
 
          if (best >= 0 && start > bestStart)
             continue;
@@ -3560,8 +3664,8 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
    const int savedData = prevData;
    const operation savedOp = prevOp;
    std::vector<Instruction *> insns, best, order;
-   std::vector<Region> regions(1);
-   Issue bestIssue = { NULL, 0, 0 };
+   Issue bestIssue = {};
+   bool texbars = false;
    const int warps = getWarpsPerScheduler(bb->getProgram());
    int bestReady;
 
@@ -3574,20 +3678,41 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       issue(bestIssue, insn);
    bestReady = score->getLatestRd();
 
-   // the last one ends the block, or its results are used after it
-   for (Instruction *insn : insns) {
-      if (insn != insns.back() && canMove(insn))
-         regions.back().insns.push_back(insn);
-      else
-         regions.emplace_back();
-   }
-   for (Region& region : regions)
-      if (region.insns.size() > 1)
-         buildGraph(region);
+   for (const Instruction *insn : insns)
+      texbars |= insn->op == OP_TEXBAR;
+
+   // Every instruction that has to stay in its place starts a new region.
+   auto findRegions = [&](std::vector<Region>& regions, bool moveTexbars) {
+      TexRegs regs = texRegs[bb->getId()];
+      auto it = insns.begin();
+
+      regions.resize(1);
+      for (Instruction *insn : insns) {
+         // the last one ends the block, or its results are used after it
+         if (insn != insns.back() && canMove(insn) &&
+             (moveTexbars || insn->op != OP_TEXBAR))
+            regions.back().insns.push_back(insn);
+         else
+            regions.emplace_back();
+      }
+      for (Region& region : regions) {
+         if (region.insns.size() > 1)
+            buildGraph(region, regs);
+         // and the one that has to stay between two regions
+         for (size_t n = region.insns.size() + 1; n && it != insns.end(); --n)
+            updateTexRegs(regs, *it++);
+      }
+   };
+   std::vector<Region> regions, fixedTexbars;
+   findRegions(regions, true);
+   // The order is only a heuristic, so more freedom isn't always better.
+   if (texbars)
+      findRegions(fixedTexbars, false);
 
    strict = true;
-   for (int p = 0; p < PRIORITY_COUNT; ++p) {
-      Issue to = { NULL, 0, 0 };
+   for (int p = 0; p < PRIORITY_COUNT + texbars; ++p) {
+      const Priority priority = p < PRIORITY_COUNT ? (Priority)p : PAIR_HEIGHT;
+      Issue to = {};
       size_t pos = 0;
 
       *score = savedScore;
@@ -3595,8 +3720,8 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       prevOp = savedOp;
 
       order.clear();
-      for (const Region& region : regions) {
-         scheduleRegion(region, (Priority)p, to, order);
+      for (const Region& region : p < PRIORITY_COUNT ? regions : fixedTexbars) {
+         scheduleRegion(region, priority, to, order);
          pos += region.insns.size();
          if (pos == insns.size())
             break;
@@ -3610,9 +3735,9 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       // slots that it takes. So a slot is only worth it if it saves a cycle for
       // each warp that the scheduler has.
       const int moreSlots = MAX2(to.slots - bestIssue.slots, 0);
-      if (to.cycle + warps * moreSlots <= bestIssue.cycle &&
+      if (to.time() + warps * moreSlots <= bestIssue.time() &&
           score->getLatestRd() <= bestReady &&
-          (to.cycle < bestIssue.cycle || to.slots < bestIssue.slots)) {
+          (to.time() < bestIssue.time() || to.slots < bestIssue.slots)) {
          best.swap(order);
          bestIssue = to;
          bestReady = score->getLatestRd();
@@ -3644,6 +3769,8 @@ SchedDataCalculator::visit(Function *func)
    for (size_t i = 0; i < scoreBoards.size(); ++i)
       scoreBoards[i].wipe(regs);
    reordered.resize(func->cfg.getSize(), false);
+   if (reorder)
+      findTexRegs(func);
    return true;
 }
 
