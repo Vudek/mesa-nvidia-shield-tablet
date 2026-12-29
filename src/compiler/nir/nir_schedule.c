@@ -64,6 +64,9 @@ typedef struct {
    nir_instr *instr;
    bool partially_evaluated_path;
 
+   /* Only valid while choosing an instruction, see nir_schedule_regs_freed() */
+   int regs_freed;
+
    /* Approximate estimate of the delay between starting this instruction and
     * its results being available.
     *
@@ -742,9 +745,9 @@ nir_schedule_choose_instruction_csr(nir_schedule_scoreboard *scoreboard)
       if (n->ready_time > scoreboard->time)
          continue;
 
-      int regs_freed = nir_schedule_regs_freed(scoreboard, n);
+      n->regs_freed = nir_schedule_regs_freed(scoreboard, n);
 
-      if (regs_freed > 0 && (!chosen || chosen->max_delay < n->max_delay)) {
+      if (n->regs_freed > 0 && (!chosen || chosen->max_delay < n->max_delay)) {
          chosen = n;
       }
    }
@@ -760,9 +763,11 @@ nir_schedule_choose_instruction_csr(nir_schedule_scoreboard *scoreboard)
 
    /* Find a leader with regs freed and pick the one with max cost. */
    list_for_each_entry(nir_schedule_node, n, &scoreboard->dag->heads, dag.link) {
-      int regs_freed = nir_schedule_regs_freed(scoreboard, n);
+      /* The others were calculated above. */
+      if (n->ready_time > scoreboard->time)
+         n->regs_freed = nir_schedule_regs_freed(scoreboard, n);
 
-      if (regs_freed > 0 && (!chosen || chosen->max_delay < n->max_delay)) {
+      if (n->regs_freed > 0 && (!chosen || chosen->max_delay < n->max_delay)) {
          chosen = n;
       }
    }
@@ -801,7 +806,7 @@ nir_schedule_choose_instruction_csr(nir_schedule_scoreboard *scoreboard)
     * XXX: Should this prioritize ready?
     */
    list_for_each_entry(nir_schedule_node, n, &scoreboard->dag->heads, dag.link) {
-      if (nir_schedule_regs_freed(scoreboard, n) != 0)
+      if (n->regs_freed != 0)
          continue;
 
       if (!chosen || chosen->max_delay < n->max_delay)

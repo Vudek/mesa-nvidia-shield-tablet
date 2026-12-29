@@ -42,79 +42,97 @@
  * This file included general link methods, using NIR.
  */
 
+/* Skips a pass if nothing has changed since it last ran. */
+#define OPT(progress, pass, ...) \
+   NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, pass, ##__VA_ARGS__)
+
+/* OPT() needs a function for each set of options. */
+static bool
+opt_peephole_select_discard(nir_shader *nir,
+                            const nir_opt_peephole_select_options *options)
+{
+   return nir_opt_peephole_select(nir, options);
+}
+
 void
 gl_nir_opts(nir_shader *nir)
 {
+   struct set *skip = _mesa_pointer_set_create(NULL);
    bool progress;
 
    MESA_TRACE_FUNC();
 
    do {
       progress = false;
+      /* These don't need another iteration, but the passes after them have to
+       * run again.
+       */
+      UNUSED bool lowered = false;
 
-      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      OPT(lowered, nir_lower_vars_to_ssa);
 
       /* Linking deals with unused inputs/outputs, but here we can remove
        * things local to the shader in the hopes that we can cleanup other
        * things. This pass will also remove variables with only stores, so we
        * might be able to make progress after it.
        */
-      NIR_PASS(progress, nir, nir_remove_dead_variables,
+      OPT(progress, nir_remove_dead_variables,
                nir_var_function_temp | nir_var_shader_temp |
                nir_var_mem_shared,
                NULL);
 
-      NIR_PASS(progress, nir, nir_opt_find_array_copies);
-      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
-      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+      OPT(progress, nir_opt_find_array_copies);
+      OPT(progress, nir_opt_copy_prop_vars);
+      OPT(progress, nir_opt_dead_write_vars);
 
       if (nir->options->lower_to_scalar) {
-         NIR_PASS(_, nir, nir_lower_alu_to_scalar,
+         OPT(lowered, nir_lower_alu_to_scalar,
                     nir->options->lower_to_scalar_filter, NULL);
-         NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
+         OPT(lowered, nir_lower_phis_to_scalar, NULL, NULL);
       }
 
-      NIR_PASS(_, nir, nir_lower_alu);
-      NIR_PASS(_, nir, nir_lower_pack);
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_remove_phis);
-      NIR_PASS(progress, nir, nir_opt_dce);
+      OPT(lowered, nir_lower_alu);
+      OPT(lowered, nir_lower_pack);
+      OPT(progress, nir_opt_copy_prop);
+      OPT(progress, nir_opt_remove_phis);
+      OPT(progress, nir_opt_dce);
 
       bool opt_loop_progress = false;
-      NIR_PASS(opt_loop_progress, nir, nir_opt_loop);
+      OPT(opt_loop_progress, nir_opt_loop);
       if (opt_loop_progress) {
          progress = true;
-         NIR_PASS(progress, nir, nir_opt_copy_prop);
-         NIR_PASS(progress, nir, nir_opt_dce);
+         OPT(progress, nir_opt_copy_prop);
+         OPT(progress, nir_opt_dce);
       }
-      NIR_PASS(progress, nir, nir_opt_if, 0);
-      NIR_PASS(progress, nir, nir_opt_dead_cf);
-      NIR_PASS(progress, nir, nir_opt_cse);
+      OPT(progress, nir_opt_if, 0);
+      OPT(progress, nir_opt_dead_cf);
+      OPT(progress, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 8,
          .indirect_load_ok = true,
          .expensive_alu_ok = true,
       };
-      NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+      OPT(progress, nir_opt_peephole_select, &peephole_select_options);
 
-      NIR_PASS(progress, nir, nir_opt_phi_precision);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
-      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      OPT(progress, nir_opt_phi_precision);
+      OPT(progress, nir_opt_algebraic);
+      OPT(progress, nir_opt_constant_folding);
 
-      NIR_PASS(progress, nir, nir_opt_undef);
+      OPT(progress, nir_opt_undef);
 
       peephole_select_options = (nir_opt_peephole_select_options){
          .limit = 0,
          .discard_ok = true,
       };
-      NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+      OPT(progress, opt_peephole_select_discard, &peephole_select_options);
       if (nir->options->max_unroll_iterations ||
             (nir->options->max_unroll_iterations_fp64 &&
                (nir->options->lower_doubles_options & nir_lower_fp64_full_software))) {
-         NIR_PASS(progress, nir, nir_opt_loop_unroll);
+         OPT(progress, nir_opt_loop_unroll);
       }
    } while (progress);
+   _mesa_set_destroy(skip, NULL);
 
    unsigned lower_flrp =
       (nir->options->lower_flrp16 ? 16 : 0) |
@@ -128,6 +146,8 @@ gl_nir_opts(nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_var_copies);
 }
+
+#undef OPT
 
 static void
 replace_tex_src(nir_tex_src *dst, nir_tex_src_type src_type, nir_def *src_def,
