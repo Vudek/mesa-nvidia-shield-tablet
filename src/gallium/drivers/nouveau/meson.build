@@ -188,19 +188,23 @@ driver_nouveau = declare_dependency(
 
 # These need the simulated GPU
 if with_tests and with_tools.contains('drm-shim')
-  foreach t : ['nvc0_buffer_fences', 'nvc0_compute_space', 'nvc0_draw_tfb', 'nvc0_map_thread_safe']
+  foreach t : [
+      'nvc0_buffer_fences', 'nvc0_compute_space', 'nvc0_dlist_subroutines',
+      'nvc0_draw_tfb', 'nvc0_map_thread_safe', 'nvc0_multiply_constants',
+    ]
     test(
       t,
       executable(
         t,
         'tests/@0@.c'.format(t),
         include_directories : [
-          inc_src, inc_include, inc_gallium, inc_gallium_aux,
+          inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_mesa,
         ],
-        link_with : [libgalliumvl, libgallium],
+        link_with : [libmesa, libgalliumvl, libgallium, libglapi],
         dependencies : [
-          driver_nouveau, dep_libdrm, idep_libnouveauwinsys, idep_mesautil,
-          idep_nir, idep_nouveau_codegen, idep_nvidia_headers, dep_thread,
+          driver_nouveau, dep_libdrm, idep_dispatch_h, idep_libnouveauwinsys,
+          idep_mesautil, idep_nir, idep_nouveau_codegen, idep_nvidia_headers,
+          dep_thread,
         ],
       ),
       env : {
