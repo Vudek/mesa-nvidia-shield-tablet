@@ -1305,6 +1305,10 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    }
 
    if (batchable && (drew || nvc0->draw_batch_active)) {
+      /* If the pushbuf is submitted while the next draw is prepared, the
+       * buffers that it uses need a new fence. */
+      nvc0->base.kick_notify = nvc0_default_kick_notify;
+
       if (drew)
          nvc0_batch_add(nvc0);
       /* The uploaded arrays aren't reused before the GPU is done with them.
