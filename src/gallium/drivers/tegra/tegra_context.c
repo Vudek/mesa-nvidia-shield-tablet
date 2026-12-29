@@ -598,6 +598,14 @@ tegra_set_tess_state(struct pipe_context *pcontext,
 }
 
 static void
+tegra_set_patch_vertices(struct pipe_context *pcontext, uint8_t patch_vertices)
+{
+   struct tegra_context *context = to_tegra_context(pcontext);
+
+   context->gpu->set_patch_vertices(context->gpu, patch_vertices);
+}
+
+static void
 tegra_set_debug_callback(struct pipe_context *pcontext,
                          const struct util_debug_callback *callback)
 {
@@ -1343,6 +1351,7 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.set_viewport_states = tegra_set_viewport_states;
    context->base.set_sampler_views = tegra_set_sampler_views;
    context->base.set_tess_state = tegra_set_tess_state;
+   context->base.set_patch_vertices = tegra_set_patch_vertices;
 
    context->base.set_debug_callback = tegra_set_debug_callback;
 
