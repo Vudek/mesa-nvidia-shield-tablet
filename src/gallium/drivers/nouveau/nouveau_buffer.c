@@ -59,15 +59,17 @@ nouveau_buffer_use_wc_gart(struct nouveau_screen *screen,
    if (buf->base.bind & PIPE_BIND_SHARED)
       return false;
 
-   /* u_upload_mgr's internal 1 MiB stream uploader uses persistent coherent
-    * mappings. It is write-only CPU upload memory, so it belongs on the WC
-    * heap. Keep application persistent/coherent buffers cached unless they
-    * have this exact single-thread stream-uploader shape.
+   /* Persistent maps are used for uploads by u_upload_mgr and glthread. Both
+    * only write to them, so they belong on the WC heap. In the cached heap, the
+    * kernel has to clean the CPU caches before each submission that uses the
+    * buffer, and unmap what was written to notice the next write.
+    *
+    * Buffers of applications have this usage only if they were created without
+    * GL_MAP_READ_BIT. Keep the others cached.
     */
    if (buf->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
                           PIPE_RESOURCE_FLAG_MAP_COHERENT))
-      return buf->base.usage == PIPE_USAGE_STREAM &&
-             !!(buf->base.flags & PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE);
+      return buf->base.usage == PIPE_USAGE_STREAM;
 
    /* Streaming write-heavy buffers benefit from write-combined mappings.
     * STAGING must stay cached for CPU readback. Default/immutable buffers
