@@ -202,7 +202,8 @@ public:
          before |= window(reg, livei.begin() - MAX_DISTANCE + 1);
          after |= window(reg, livei.end());
       }
-      return MIN2(before ? MAX_DISTANCE - util_last_bit(before) : MAX_DISTANCE,
+      return MIN2(before ? MAX_DISTANCE - (int)util_last_bit(before)
+                         : MAX_DISTANCE,
                   after ? ffs(after) - 1 : MAX_DISTANCE);
    }
 

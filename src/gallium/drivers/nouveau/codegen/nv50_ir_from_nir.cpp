@@ -38,6 +38,7 @@
 #include <unordered_map>
 #include <cstring>
 #include <list>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -186,6 +187,8 @@ private:
    bool visit(nir_cf_node *);
    bool visit(nir_function *);
    bool visit(nir_if *);
+   void findDivergentIfs(exec_list *);
+   void removeRedundantJoins(nir_block *);
    bool visit(nir_instr *);
    bool visit(nir_intrinsic_instr *);
    bool visit(nir_jump_instr *);
@@ -212,6 +215,7 @@ private:
    NirBlockMap blocks;
    unsigned int curLoopDepth;
    unsigned int curIfDepth;
+   std::unordered_set<const nir_if *> divergentIfs;
 
    BasicBlock *exit;
    Value *zero;
@@ -1573,6 +1577,58 @@ Converter::visit(nir_block *block)
    return true;
 }
 
+void
+Converter::findDivergentIfs(exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (nir_src_is_divergent(&nif->condition))
+            divergentIfs.insert(nif);
+         findDivergentIfs(&nif->then_list);
+         findDivergentIfs(&nif->else_list);
+      } else
+      if (node->type == nir_cf_node_loop) {
+         findDivergentIfs(&nir_cf_node_as_loop(node)->body);
+      }
+   }
+}
+
+// Each join takes 16 cycles. If nothing happens between the join of an if and
+// the one of the if around it, then the threads only have to meet there. That's
+// the case for each "else if".
+// @block is the last one of a side of the outer if.
+void
+Converter::removeRedundantJoins(nir_block *block)
+{
+   nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+   if (!prev || prev->type != nir_cf_node_if)
+      return;
+
+   Instruction *insn = convert(block)->getEntry();
+   FlowInstruction *join = NULL;
+   if (insn && insn->op == OP_JOIN) {
+      join = insn->asFlow();
+      insn = insn->next;
+   }
+   if (!insn || insn->op != OP_BRA || insn->getPredicate())
+      return;
+
+   nir_if *nif = nir_cf_node_as_if(prev);
+   if (join) {
+      BasicBlock *headBB =
+         convert(nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node)));
+      if (!headBB->joinAt)
+         return;
+      delete_Instruction(prog, headBB->joinAt);
+      headBB->joinAt = NULL;
+      delete_Instruction(prog, join);
+   } else {
+      removeRedundantJoins(nir_if_last_then_block(nif));
+      removeRedundantJoins(nir_if_last_else_block(nif));
+   }
+}
+
 bool
 Converter::visit(nir_if *nif)
 {
@@ -1626,6 +1682,10 @@ Converter::visit(nir_if *nif)
       insertJoins = false;
    }
 
+   // the threads can only go different ways if the condition isn't the same
+   if (!divergentIfs.count(nif))
+      insertJoins = false;
+
    /* we made sure that all threads would converge at the same block */
    if (insertJoins) {
       BasicBlock *conv = convert(lastThen->successors[0]);
@@ -1633,6 +1693,9 @@ Converter::visit(nir_if *nif)
       headBB->joinAt = mkFlow(OP_JOINAT, conv, CC_ALWAYS, NULL);
       setPosition(conv, false);
       mkFlow(OP_JOIN, NULL, CC_ALWAYS, NULL)->fixed = 1;
+
+      removeRedundantJoins(lastThen);
+      removeRedundantJoins(lastElse);
    }
 
    curIfDepth--;
@@ -3494,6 +3557,10 @@ Converter::run()
    NIR_PASS(_, nir, nir_lower_bit_size, Converter::lowerBitSizeCB, this);
 
    nir_divergence_analysis(nir);
+   // It's less exact without SSA: threads can leave a loop with different
+   // values of a register that is always the same inside of it.
+   nir_foreach_function_impl(impl, nir)
+      findDivergentIfs(&impl->body);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, true);
 
    /* codegen keeps the order of the instructions, so in chains like
