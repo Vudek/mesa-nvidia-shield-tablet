@@ -341,7 +341,7 @@ nvc0_miptree_init_layout_tiled(struct nv50_miptree *mt, uint64_t modifier)
 
       lvl->pitch = align(nbx * blocksize, tsx);
 
-      mt->total_size += lvl->pitch * align(nby, tsy) * align(d, tsz);
+      mt->total_size += (uint64_t)lvl->pitch * align(nby, tsy) * align(d, tsz);
 
       w = u_minify(w, 1);
       h = u_minify(h, 1);
@@ -349,9 +349,10 @@ nvc0_miptree_init_layout_tiled(struct nv50_miptree *mt, uint64_t modifier)
    }
 
    if (pt->array_size > 1) {
-      mt->layer_stride = align(mt->total_size,
-                               NVC0_TILE_SIZE(mt->level[0].tile_mode));
-      mt->total_size = mt->layer_stride * pt->array_size;
+      const uint64_t layer_stride =
+         align64(mt->total_size, NVC0_TILE_SIZE(mt->level[0].tile_mode));
+      mt->layer_stride = layer_stride;
+      mt->total_size = layer_stride * pt->array_size;
    }
 }
 
@@ -576,6 +577,12 @@ nvc0_miptree_create(struct pipe_screen *pscreen,
          return NULL;
       }
    }
+   /* The offsets of levels and layers have 32 bits. */
+   if (mt->total_size > UINT32_MAX) {
+      FREE(mt);
+      return NULL;
+   }
+
    bo_config.nvc0.tile_mode = mt->level[0].tile_mode;
 
    if (!bo_config.nvc0.memtype && (pt->usage == PIPE_USAGE_STAGING || pt->bind & PIPE_BIND_SHARED))

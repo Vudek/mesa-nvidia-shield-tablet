@@ -3017,7 +3017,10 @@ class SchedDataCalculator : public Pass
 {
 public:
    SchedDataCalculator(const Target *targ) : score(NULL), prevData(0),
-      prevOp(OP_NOP), targ(targ) { }
+      prevOp(OP_NOP), targ(targ), reorder(false), track(false),
+      strict(false) { }
+
+   bool calculate(Function *, bool reorder);
 
 private:
    struct RegScores
@@ -3161,15 +3164,41 @@ private:
 
    const Target *targ;
 
+   bool reorder; // choose the order of the instructions
+   bool track; // record WAR & WAW, for blocks that were reordered
+   bool strict; // also wait for WAR & WAW
+   std::vector<bool> reordered; // by block ID
+
    bool visit(Function *);
    bool visit(BasicBlock *);
+
+   // The issue of a sequence of instructions, starting with the current scores
+   struct Issue
+   {
+      Instruction *last;
+      int cycle; // when the last instruction was issued
+      int slots; // dual-issued instructions share one
+   };
+   void issue(Issue&, Instruction *);
+   struct Node
+   {
+      std::vector<int> succs; // always later in the original order
+      int preds;
+      int height; // cycles from here until all results in the region are ready
+   };
+   bool canMove(const Instruction *) const;
+   void buildGraph(const std::vector<Instruction *>&, std::vector<Node>&) const;
+   enum Priority { HEIGHT, PAIR_HEIGHT, PAIR_ORIGINAL, PRIORITY_COUNT };
+   void scheduleRegion(const std::vector<Instruction *>&, Priority, Issue&,
+                       std::vector<Instruction *>& order);
+   void scheduleBlock(BasicBlock *);
 
    void commitInsn(const Instruction *, int cycle);
    int calcDelay(const Instruction *, int cycle) const;
    void setDelay(Instruction *, int delay, Instruction *next);
 
-   void recordRd(const Value *, const int ready);
    void recordWr(const Value *, const int ready);
+   void recordAccess(const Value *, const int ready); // for checkWr()
    void checkRd(const Value *, int cycle, int& delay) const;
    void checkWr(const Value *, int cycle, int& delay) const;
 
@@ -3221,6 +3250,334 @@ SchedDataCalculator::getCycles(const Instruction *insn, int origDelay) const
    return (insn->sched == 0x04) ? 0 : 32;
 }
 
+// Whether the instruction can change places with others at all. This is only
+// about effects that its sources and definitions don't show.
+bool
+SchedDataCalculator::canMove(const Instruction *insn) const
+{
+   if (insn->join || insn->exit || insn->terminator || insn->asFlow())
+      return false;
+
+   // the scores don't track parts of a register
+   for (int d = 0; insn->defExists(d); ++d)
+      if (insn->def(d).getFile() == FILE_GPR && insn->getDef(d)->reg.size < 4)
+         return false;
+   for (int s = 0; insn->srcExists(s); ++s)
+      if (insn->src(s).getFile() == FILE_GPR && insn->getSrc(s)->reg.size < 4)
+         return false;
+
+   switch (insn->op) {
+   case OP_PFETCH:
+   case OP_AFETCH:
+   case OP_DFDX:
+   case OP_DFDY:
+   case OP_QUADOP:
+      return true;
+   default:
+      break;
+   }
+
+   switch (Target::getOpClass(insn->op)) {
+   case OPCLASS_MOVE:
+   case OPCLASS_LOAD:
+   case OPCLASS_STORE:
+   case OPCLASS_ARITH:
+   case OPCLASS_SHIFT:
+   case OPCLASS_SFU:
+   case OPCLASS_LOGIC:
+   case OPCLASS_COMPARE:
+   case OPCLASS_CONVERT:
+   case OPCLASS_TEXTURE:
+   case OPCLASS_VECTOR:
+   case OPCLASS_BITFIELD:
+      return true;
+   default:
+      // Including TEXBAR: it depends on the number of TEXes before it, and it
+      // doesn't list all the registers that are only safe to use after it.
+      return false;
+   }
+}
+
+void
+SchedDataCalculator::buildGraph(const std::vector<Instruction *>& insns,
+                                std::vector<Node>& nodes) const
+{
+   // $r0-$r254, $p0-$p6, $c; the others are constants
+   const int P = 255, C = P + 7, N = C + 1;
+   std::vector<int> writer(N, -1);
+   std::vector<std::vector<int> > readers(N);
+   std::vector<int> loads;
+   int store = -1, tex = -1;
+
+   auto range = [&](const Value *v, int& a, int& b) {
+      a = b = 0;
+      switch (v->reg.file) {
+      case FILE_GPR:
+         a = v->reg.data.id;
+         b = MIN2(a + (int)v->reg.size / 4, P);
+         break;
+      case FILE_PREDICATE:
+         a = P + v->reg.data.id;
+         b = MIN2(a + 1, C);
+         break;
+      case FILE_FLAGS:
+         a = C;
+         b = N;
+         break;
+      default:
+         break;
+      }
+   };
+   auto depend = [&](int from, int to) {
+      if (from < 0 || from == to)
+         return;
+      nodes[from].succs.push_back(to);
+      nodes[to].preds++;
+   };
+
+   nodes.assign(insns.size(), Node());
+   for (int i = 0; i < (int)insns.size(); ++i) {
+      const Instruction *insn = insns[i];
+      const OpClass cl = Target::getOpClass(insn->op);
+      int a, b;
+
+      nodes[i].preds = 0;
+
+      for (int s = 0; insn->srcExists(s); ++s) {
+         range(insn->getSrc(s), a, b);
+         for (int r = a; r < b; ++r)
+            depend(writer[r], i);
+      }
+      for (int d = 0; insn->defExists(d); ++d) {
+         range(insn->getDef(d), a, b);
+         for (int r = a; r < b; ++r) {
+            depend(writer[r], i);
+            for (int reader : readers[r])
+               depend(reader, i);
+         }
+      }
+      for (int s = 0; insn->srcExists(s); ++s) {
+         range(insn->getSrc(s), a, b);
+         for (int r = a; r < b; ++r)
+            readers[r].push_back(i);
+      }
+      for (int d = 0; insn->defExists(d); ++d) {
+         range(insn->getDef(d), a, b);
+         for (int r = a; r < b; ++r) {
+            writer[r] = i;
+            readers[r].clear();
+         }
+      }
+
+      if (cl == OPCLASS_TEXTURE) {
+         // TEXBAR counts them
+         depend(tex, i);
+         tex = i;
+      } else
+      if (cl == OPCLASS_LOAD || cl == OPCLASS_STORE) {
+         const DataFile file = insn->src(0).getFile();
+
+         if (cl == OPCLASS_LOAD &&
+             (file == FILE_MEMORY_CONST || file == FILE_SHADER_INPUT))
+            continue; // read-only
+         depend(store, i);
+         if (cl == OPCLASS_LOAD && file == FILE_MEMORY_LOCAL) {
+            loads.push_back(i);
+         } else {
+            // keep the order of everything that others could notice
+            for (int load : loads)
+               depend(load, i);
+            loads.clear();
+            store = i;
+         }
+      }
+   }
+
+   for (int i = insns.size() - 1; i >= 0; --i) {
+      const Instruction *insn = insns[i];
+      int latency = targ->getLatency(insn);
+
+      // A TEX can take hundreds of cycles, so it should start early.
+      if (Target::getOpClass(insn->op) == OPCLASS_TEXTURE)
+         latency += 100;
+      else
+      if (insn->defExists(0) && insn->def(0).getFile() != FILE_GPR)
+         latency += 4; // see recordWr()
+
+      nodes[i].height = latency;
+      for (int succ : nodes[i].succs) {
+         bool raw = false;
+         for (int d = 0; !raw && insn->defExists(d); ++d)
+            for (int s = 0; !raw && insns[succ]->srcExists(s); ++s)
+               raw = insn->getDef(d)->interfers(insns[succ]->getSrc(s));
+         nodes[i].height = MAX2(nodes[i].height,
+                                nodes[succ].height + (raw ? latency : 1));
+      }
+   }
+}
+
+void
+SchedDataCalculator::issue(Issue& to, Instruction *insn)
+{
+   if (to.last) {
+      const int delay = calcDelay(insn, to.cycle);
+      setDelay(to.last, delay, insn);
+      to.cycle += getCycles(to.last, delay);
+      to.slots += to.last->sched != 0x04;
+   } else {
+      // the block before has to wait for this
+      to.cycle += calcDelay(insn, to.cycle) + 1;
+   }
+   commitInsn(insn, to.cycle);
+   to.last = insn;
+}
+
+// List scheduling: always issue an instruction that can start first. If there
+// are several, with PAIR_* prefer one that others can be dual-issued with, and
+// then the one with the longest chain of results that depend on it, or the one
+// that came first.
+void
+SchedDataCalculator::scheduleRegion(const std::vector<Instruction *>& insns,
+                                    Priority priority, Issue& to,
+                                    std::vector<Instruction *>& order)
+{
+   std::vector<Node> nodes;
+   std::vector<int> ready, delays;
+
+   buildGraph(insns, nodes);
+   for (int i = 0; i < (int)insns.size(); ++i)
+      if (!nodes[i].preds)
+         ready.push_back(i);
+
+   while (!ready.empty()) {
+      int best = -1, bestStart = 0;
+      bool bestPair = false;
+
+      delays.resize(ready.size());
+      for (int n = 0; n < (int)ready.size(); ++n)
+         delays[n] = calcDelay(insns[ready[n]], to.cycle);
+
+      for (int n = 0; n < (int)ready.size(); ++n) {
+         const Instruction *insn = insns[ready[n]];
+         int start = MAX2(delays[n], 0) + 1;
+         bool pair = false;
+
+         // the same condition as in setDelay()
+         if (to.last && delays[n] < 0 && prevData != 0x04 &&
+             targ->canDualIssue(to.last, insn))
+            start = 0;
+
+         if (best >= 0 && start > bestStart)
+            continue;
+
+         // Limit this, a block can have thousands of instructions.
+         if (priority != HEIGHT && start)
+            for (int m = 0; !pair && m < MIN2((int)ready.size(), 32); ++m)
+               pair = m != n && delays[m] < start &&
+                      targ->canDualIssue(insn, insns[ready[m]]);
+
+         if (best >= 0 && start == bestStart) {
+            const int h = nodes[ready[n]].height;
+            const int bestH = nodes[ready[best]].height;
+
+            if (pair != bestPair) {
+               if (bestPair)
+                  continue;
+            } else
+            if (priority != PAIR_ORIGINAL && h != bestH) {
+               if (h < bestH)
+                  continue;
+            } else
+            if (ready[n] > ready[best]) {
+               continue;
+            }
+         }
+         best = n;
+         bestStart = start;
+         bestPair = pair;
+      }
+
+      const int i = ready[best];
+      ready[best] = ready.back();
+      ready.pop_back();
+
+      issue(to, insns[i]);
+      order.push_back(insns[i]);
+      for (int succ : nodes[i].succs)
+         if (!--nodes[succ].preds)
+            ready.push_back(succ);
+   }
+}
+
+void
+SchedDataCalculator::scheduleBlock(BasicBlock *bb)
+{
+   const RegScores savedScore = *score;
+   const int savedData = prevData;
+   const operation savedOp = prevOp;
+   std::vector<Instruction *> insns, best;
+   Issue bestIssue = { NULL, 0, 0 };
+   int bestReady;
+
+   for (Instruction *insn = bb->getEntry(); insn; insn = insn->next)
+      insns.push_back(insn);
+   if (insns.size() < 3)
+      return;
+
+   for (Instruction *insn : insns)
+      issue(bestIssue, insn);
+   bestReady = score->getLatestRd();
+
+   strict = true;
+   for (int p = 0; p < PRIORITY_COUNT; ++p) {
+      std::vector<Instruction *> order, region;
+      Issue to = { NULL, 0, 0 };
+
+      *score = savedScore;
+      prevData = savedData;
+      prevOp = savedOp;
+
+      for (Instruction *insn : insns) {
+         // the last one ends the block, or its results are used after it
+         if (insn != insns.back() && canMove(insn)) {
+            region.push_back(insn);
+            continue;
+         }
+         scheduleRegion(region, (Priority)p, to, order);
+         region.clear();
+         issue(to, insn);
+         order.push_back(insn);
+      }
+      assert(order.size() == insns.size());
+
+      // Other warps can use the cycles in which this one waits, but not the
+      // slots that it takes. So don't trade one for the other.
+      if (to.cycle <= bestIssue.cycle && to.slots <= bestIssue.slots &&
+          score->getLatestRd() <= bestReady &&
+          (to.cycle < bestIssue.cycle || to.slots < bestIssue.slots)) {
+         best.swap(order);
+         bestIssue = to;
+         bestReady = score->getLatestRd();
+      }
+   }
+
+   *score = savedScore;
+   prevData = savedData;
+   prevOp = savedOp;
+   if (best.empty())
+      return;
+
+   reordered[bb->getId()] = true;
+
+   Instruction *const last = insns.back();
+   for (Instruction *insn : best) {
+      if (insn == last)
+         break;
+      bb->remove(insn);
+      bb->insertBefore(last, insn);
+   }
+}
+
 bool
 SchedDataCalculator::visit(Function *func)
 {
@@ -3228,6 +3585,7 @@ SchedDataCalculator::visit(Function *func)
    scoreBoards.resize(func->cfg.getSize());
    for (size_t i = 0; i < scoreBoards.size(); ++i)
       scoreBoards[i].wipe(regs);
+   reordered.resize(func->cfg.getSize(), false);
    return true;
 }
 
@@ -3263,6 +3621,11 @@ SchedDataCalculator::visit(BasicBlock *bb)
    score->print(cycle);
 #endif
 
+   strict = false;
+   if (reorder)
+      scheduleBlock(bb);
+   strict = reordered[bb->getId()];
+
    for (insn = bb->getEntry(); insn && insn->next; insn = insn->next) {
       next = insn->next;
 
@@ -3282,6 +3645,10 @@ SchedDataCalculator::visit(BasicBlock *bb)
    commitInsn(insn, cycle);
 
    int bbDelay = -1;
+
+   for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next())
+      if (reordered[BasicBlock::get(ei.getNode())->getId()])
+         strict = true;
 
    for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next()) {
       BasicBlock *out = BasicBlock::get(ei.getNode());
@@ -3319,9 +3686,12 @@ SchedDataCalculator::calcDelay(const Instruction *insn, int cycle) const
 
    for (int s = 0; insn->srcExists(s); ++s)
       checkRd(insn->getSrc(s), cycle, delay);
-   // WAR & WAW don't seem to matter
-   // for (int s = 0; insn->srcExists(s); ++s)
-   //   recordRd(insn->getSrc(s), cycle);
+   // WAR & WAW don't seem to matter in the order that the shader had, but NAK
+   // waits for them. We could have moved such instructions closer, so do the
+   // same, except for arithmetic, where code always had WAR without a delay.
+   if (strict)
+      for (int d = 0; insn->defExists(d); ++d)
+         checkWr(insn->getDef(d), cycle, delay);
 
    switch (Target::getOpClass(insn->op)) {
    case OPCLASS_SFU:
@@ -3359,9 +3729,14 @@ SchedDataCalculator::commitInsn(const Instruction *insn, int cycle)
 
    for (int d = 0; insn->defExists(d); ++d)
       recordWr(insn->getDef(d), ready);
-   // WAR & WAW don't seem to matter
-   // for (int s = 0; insn->srcExists(s); ++s)
-   //   recordRd(insn->getSrc(s), cycle);
+   if (track) {
+      for (int d = 0; insn->defExists(d); ++d)
+         recordAccess(insn->getDef(d), ready);
+      const OpClass cl = Target::getOpClass(insn->op);
+      if (cl == OPCLASS_LOAD || cl == OPCLASS_STORE || cl == OPCLASS_TEXTURE)
+         for (int s = 0; insn->srcExists(s); ++s)
+            recordAccess(insn->getSrc(s), cycle + 4);
+   }
 
    switch (Target::getOpClass(insn->op)) {
    case OPCLASS_SFU:
@@ -3480,28 +3855,49 @@ SchedDataCalculator::recordWr(const Value *v, const int ready)
 }
 
 void
-SchedDataCalculator::recordRd(const Value *v, const int ready)
+SchedDataCalculator::recordAccess(const Value *v, const int ready)
 {
    int a = v->reg.data.id;
 
    if (v->reg.file == FILE_GPR) {
       int b = a + v->reg.size / 4;
       for (int r = a; r < b; ++r)
-         score->wr.r[r] = ready;
+         score->wr.r[r] = MAX2(score->wr.r[r], ready);
    } else
    if (v->reg.file == FILE_PREDICATE) {
-      score->wr.p[a] = ready;
+      score->wr.p[a] = MAX2(score->wr.p[a], ready);
    } else
    if (v->reg.file == FILE_FLAGS) {
-      score->wr.c = ready;
+      score->wr.c = MAX2(score->wr.c, ready);
    }
+}
+
+bool
+SchedDataCalculator::calculate(Function *func, bool reorder)
+{
+   // The delay at the end of a block depends on how the next ones start, so
+   // all of them need their final order first.
+   track = reorder;
+   if (reorder) {
+      this->reorder = true;
+      if (!run(func, true, true))
+         return false;
+      this->reorder = false;
+   }
+   return run(func, true, true);
 }
 
 bool
 calculateSchedDataNVC0(const Target *targ, Function *func)
 {
-   SchedDataCalculator sched(targ);
-   return sched.run(func, true, true);
+   // NIR only orders the instructions for fewer registers and early texture
+   // fetches, and codegen keeps that order. To compare shaders, also set
+   // MESA_SHADER_CACHE_DISABLE=1.
+   const bool reorder = targ->getChipset() == NVISA_GK20A_CHIPSET &&
+                        func->getProgram()->optLevel >= 1 &&
+                        debug_get_bool_option("NV50_PROG_REORDER", true);
+
+   return SchedDataCalculator(targ).calculate(func, reorder);
 }
 
 void
