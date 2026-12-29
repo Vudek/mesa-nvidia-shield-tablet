@@ -149,13 +149,27 @@ _mesa_trace_scope_begin_name(bool cond, const char *name)
    return scope;
 }
 
+/* Whether anything can receive the name of a scope */
+static inline bool
+_mesa_trace_enabled(void)
+{
+#if defined(HAVE_GPUVIS) || defined(HAVE_SYSPROF)
+   return true;
+#elif defined(HAVE_PERFETTO)
+   return util_perfetto_is_tracing_enabled();
+#else
+   return false;
+#endif
+}
+
 __attribute__((format(printf, 2, 3)))
 static inline struct _mesa_trace_scope
 _mesa_trace_scope_begin(bool cond, const char *format, ...)
 {
    struct _mesa_trace_scope scope = { .cond = cond };
 
-   if (unlikely(cond)) {
+   /* Formatting the name is slow. */
+   if (unlikely(cond) && _mesa_trace_enabled()) {
       char name[_MESA_TRACE_SCOPE_MAX_NAME_LENGTH];
       va_list args;
 
