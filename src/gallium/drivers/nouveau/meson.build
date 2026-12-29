@@ -185,3 +185,31 @@ driver_nouveau = declare_dependency(
   dependencies : [idep_nir, idep_nouveau_codegen],
   link_with : [libnouveau_codegen, libnouveau],
 )
+
+# These need the simulated GPU
+if with_tests and with_tools.contains('drm-shim')
+  foreach t : ['nvc0_draw_tfb']
+    test(
+      t,
+      executable(
+        t,
+        'tests/@0@.c'.format(t),
+        include_directories : [
+          inc_src, inc_include, inc_gallium, inc_gallium_aux,
+        ],
+        link_with : [libgalliumvl, libgallium],
+        dependencies : [
+          driver_nouveau, dep_libdrm, idep_libnouveauwinsys, idep_mesautil,
+          idep_nir,
+        ],
+      ),
+      env : {
+        'LD_PRELOAD' : libnouveau_noop_drm_shim.full_path(),
+        'NOUVEAU_CHIPSET' : 'ea',
+        'MESA_SHADER_CACHE_DISABLE' : 'true',
+      },
+      depends : libnouveau_noop_drm_shim,
+      suite : 'nouveau',
+    )
+  endforeach
+endif
