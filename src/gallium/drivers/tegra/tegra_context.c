@@ -1087,8 +1087,15 @@ tegra_launch_grid(struct pipe_context *pcontext,
                   const struct pipe_grid_info *info)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_grid_info gpu;
 
-   /* XXX unwrap info->indirect? */
+   if (info->indirect) {
+      memcpy(&gpu, info, sizeof(gpu));
+      gpu.indirect = tegra_resource_unwrap(info->indirect);
+      gpu.indirect_draw_count =
+         tegra_resource_unwrap(info->indirect_draw_count);
+      info = &gpu;
+   }
 
    context->gpu->launch_grid(context->gpu, info);
 }
