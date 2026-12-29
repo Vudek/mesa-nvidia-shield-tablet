@@ -2832,6 +2832,8 @@ _mesa_renderbuffer_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,
    }
    else {
       /* Probably ran out of memory - clear the fields */
+      _mesa_error(ctx, GL_OUT_OF_MEMORY, "glRenderbufferStorage(%dx%d)",
+                  width, height);
       rb->Width = 0;
       rb->Height = 0;
       rb->Format = MESA_FORMAT_NONE;
@@ -5742,6 +5744,10 @@ do_discard_framebuffer(struct gl_context *ctx, struct gl_framebuffer *fb,
       return;
 
    prsc = att->Renderbuffer->texture;
+
+   /* The buffers of a window are only allocated at the first draw or clear. */
+   if (!prsc)
+      return;
 
    /* using invalidate_resource will only work for simple 2D resources */
    if (prsc->depth0 != 1 || prsc->array_size != 1 || prsc->last_level != 0)

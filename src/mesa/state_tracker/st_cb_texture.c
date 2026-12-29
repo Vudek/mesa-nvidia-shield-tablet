@@ -2182,6 +2182,12 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    st_flush_bitmap_cache(st);
    st_invalidate_readpix_cache(st);
 
+   /* glTexImage without data only allocates the texture. Don't create a
+    * staging texture for it below.
+    */
+   if (!pixels && !unpack->BufferObj)
+      return;
+
    assert(!_mesa_is_format_etc2(texImage->TexFormat) &&
           !_mesa_is_format_astc_2d(texImage->TexFormat) &&
           texImage->TexFormat != MESA_FORMAT_ETC1_RGB8);
