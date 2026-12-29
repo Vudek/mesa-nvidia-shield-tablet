@@ -3199,6 +3199,7 @@ private:
    enum Priority { HEIGHT, PAIR_HEIGHT, PAIR_ORIGINAL, PRIORITY_COUNT };
    void scheduleRegion(const Region&, Priority, Issue&,
                        std::vector<Instruction *>& order);
+   static int getWarpsPerScheduler(const Program *);
    void scheduleBlock(BasicBlock *);
 
    void commitInsn(const Instruction *, int cycle);
@@ -3542,6 +3543,16 @@ SchedDataCalculator::scheduleRegion(const Region& region,
    }
 }
 
+// An SMX has 4 schedulers and space for 64 warps with up to 32 registers. If a
+// shader uses more of the 64K registers, then fewer warps can run.
+int
+SchedDataCalculator::getWarpsPerScheduler(const Program *prog)
+{
+   const int gprs = align(MAX2(prog->maxGPR + 1, 32), 8);
+
+   return MAX2(65536 / 32 / gprs / 4, 1);
+}
+
 void
 SchedDataCalculator::scheduleBlock(BasicBlock *bb)
 {
@@ -3551,6 +3562,7 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
    std::vector<Instruction *> insns, best, order;
    std::vector<Region> regions(1);
    Issue bestIssue = { NULL, 0, 0 };
+   const int warps = getWarpsPerScheduler(bb->getProgram());
    int bestReady;
 
    for (Instruction *insn = bb->getEntry(); insn; insn = insn->next)
@@ -3595,10 +3607,10 @@ SchedDataCalculator::scheduleBlock(BasicBlock *bb)
       assert(order.size() == insns.size());
 
       // Other warps can use the cycles in which this one waits, but not the
-      // slots that it takes. A scheduler has up to 16 warps, so a slot is only
-      // worth it if it saves each of them at least 16 cycles.
+      // slots that it takes. So a slot is only worth it if it saves a cycle for
+      // each warp that the scheduler has.
       const int moreSlots = MAX2(to.slots - bestIssue.slots, 0);
-      if (to.cycle + 16 * moreSlots <= bestIssue.cycle &&
+      if (to.cycle + warps * moreSlots <= bestIssue.cycle &&
           score->getLatestRd() <= bestReady &&
           (to.cycle < bestIssue.cycle || to.slots < bestIssue.slots)) {
          best.swap(order);
