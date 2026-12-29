@@ -22,6 +22,16 @@ Gallium drivers and the X11/Wayland platforms, for example with the options
 `-Dgallium-drivers=nouveau,tegra -Dvulkan-drivers=nouveau`. See the upstream
 Mesa documentation in `docs/` for the full build and dependency requirements.
 
+Use `-Dbuildtype=release` (or add `-Db_ndebug=true` to another build type) for
+the tablet. Otherwise Mesa keeps its internal checks, which make compiling
+shaders and drawing noticeably slower. To see whether an installed build has
+them, run this with the path of the installed library. It prints a line if the
+checks are in:
+
+```sh
+strings libgallium-*.so | grep -m1 "NIR validation failed"
+```
+
 ## Repository notes
 
 - Upstream Mesa license terms are in `licenses/` and the source file headers
