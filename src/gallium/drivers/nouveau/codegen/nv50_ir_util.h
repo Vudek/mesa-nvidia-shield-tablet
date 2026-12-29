@@ -23,6 +23,7 @@
 #ifndef __NV50_IR_UTIL_H__
 #define __NV50_IR_UTIL_H__
 
+#include <deque>
 #include <new>
 #include <assert.h>
 #include <stdio.h>
@@ -422,6 +423,66 @@ private:
    DynArray data;
    Stack ids;
    unsigned int size;
+};
+
+// The operands of an instruction. The first N are stored in place, because an
+// empty std::deque already allocates more than 500 bytes, and nearly all
+// instructions have only a few operands.
+// It only grows, and its elements never move, since values have pointers to
+// their uses and definitions.
+template<typename T, unsigned N>
+class OperandList
+{
+public:
+   OperandList() : count(0) { }
+   ~OperandList()
+   {
+      for (unsigned i = 0; i < MIN2(count, N); ++i)
+         local(i)->~T();
+   }
+
+   OperandList(const OperandList&) = delete;
+   OperandList& operator=(const OperandList&) = delete;
+
+   inline unsigned size() const { return count; }
+
+   inline T& operator[](unsigned i)
+   {
+      assert(i < count);
+      return i < N ? *local(i) : (*more)[i - N];
+   }
+   inline const T& operator[](unsigned i) const
+   {
+      assert(i < count);
+      return i < N ? *local(i) : (*more)[i - N];
+   }
+
+   void grow(unsigned size)
+   {
+      assert(size >= count);
+      for (; count < MIN2(size, N); ++count)
+         new (&storage[count * sizeof(T)]) T();
+      if (size > N) {
+         if (!more)
+            more.reset(new std::deque<T>());
+         more->resize(size - N);
+         count = size;
+      }
+   }
+
+private:
+   inline T *local(unsigned i)
+   {
+      return reinterpret_cast<T *>(&storage[i * sizeof(T)]);
+   }
+   inline const T *local(unsigned i) const
+   {
+      return reinterpret_cast<const T *>(&storage[i * sizeof(T)]);
+   }
+
+   alignas(T) unsigned char storage[N * sizeof(T)];
+   std::unique_ptr<std::deque<T>> more;
+   unsigned count;
 };
 
 class Interval

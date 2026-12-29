@@ -981,8 +981,8 @@ public:
    BasicBlock *bb;
 
 protected:
-   std::deque<ValueDef> defs; // no gaps !
-   std::deque<ValueRef> srcs; // no gaps !
+   OperandList<ValueDef, 2> defs; // no gaps !
+   OperandList<ValueRef, 4> srcs; // no gaps !
 
    // instruction specific methods:
    // (don't want to subclass, would need more constructors and memory pools)
