@@ -282,7 +282,8 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
       return;
    }
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
 
    assert(nv50_2d_dst_format_faithful(dst->format));
    assert(nv50_2d_src_format_faithful(src->format));
@@ -303,6 +304,7 @@ nvc0_resource_copy_region(struct pipe_context *pipe,
          break;
    }
    nouveau_bufctx_reset(nvc0->bufctx, 0);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
@@ -321,10 +323,13 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
 
    assert(dst->texture->target != PIPE_BUFFER);
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
 
-   if (!PUSH_SPACE(push, 32 + sf->depth))
+   if (!PUSH_SPACE(push, 32 + sf->depth)) {
+      simple_mtx_unlock(&nvc0->screen->state_lock);
       return;
+   }
 
    PUSH_REF1 (push, res->bo, res->domain | NOUVEAU_BO_WR);
 
@@ -391,6 +396,7 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
       IMMED_NVC0(push, NVC0_3D(COND_MODE), nvc0->cond_condmode);
 
    nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 /* Callers may pass a plain pipe_surface template, such as a plane returned
@@ -553,8 +559,6 @@ nvc0_clear_buffer(struct pipe_context *pipe,
    enum pipe_format dst_fmt;
    unsigned width, height, elements;
 
-   nvc0_batch_flush(nvc0);
-
    assert(res->target == PIPE_BUFFER);
    assert(nouveau_bo_memtype(buf->bo) == 0);
 
@@ -599,9 +603,12 @@ nvc0_clear_buffer(struct pipe_context *pipe,
 
    assert(size % data_size == 0);
 
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
+
    if (data_size == 12) {
       nvc0_clear_buffer_push(pipe, res, offset, size, data, data_size);
-      return;
+      goto out;
    }
 
    if (offset & 0xff) {
@@ -611,7 +618,7 @@ nvc0_clear_buffer(struct pipe_context *pipe,
       offset += fixup_size;
       size -= fixup_size;
       if (!size)
-         return;
+         goto out;
    }
 
    elements = size / data_size;
@@ -622,7 +629,7 @@ nvc0_clear_buffer(struct pipe_context *pipe,
    assert(width > 0);
 
    if (!PUSH_SPACE(push, 40))
-      return;
+      goto out;
 
    PUSH_REF1 (push, buf->bo, buf->domain | NOUVEAU_BO_WR);
 
@@ -668,6 +675,21 @@ nvc0_clear_buffer(struct pipe_context *pipe,
    }
 
    nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
+
+out:
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+}
+
+/* For writes to a resource that don't go through the bound framebuffer. */
+static void
+nvc0_zcull_resource_written_locked(struct nvc0_context *nvc0,
+                                   struct pipe_resource *res)
+{
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
+
+   nv50_miptree(res)->zcull_id = 0;
+   if (nvc0->framebuffer.zsbuf.texture == res)
+      nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
 }
 
 static void
@@ -690,10 +712,13 @@ nvc0_clear_depth_stencil_internal(struct pipe_context *pipe,
 
    assert(dst->texture->target != PIPE_BUFFER);
 
-   nvc0_batch_flush(nvc0);
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_batch_flush_locked(nvc0);
 
-   if (!PUSH_SPACE(push, 33 + sf->depth))
+   if (!PUSH_SPACE(push, 33 + sf->depth)) {
+      simple_mtx_unlock(&nvc0->screen->state_lock);
       return;
+   }
 
    PUSH_REF1 (push, mt->base.bo, mt->base.domain | NOUVEAU_BO_WR);
 
@@ -701,7 +726,7 @@ nvc0_clear_depth_stencil_internal(struct pipe_context *pipe,
     * the clear. Another context can have turned it on, so don't check that.
     */
    if (nvc0->screen->zcull.ctxsw_size) {
-      nvc0_zcull_resource_written(nvc0, dst->texture);
+      nvc0_zcull_resource_written_locked(nvc0, dst->texture);
       IMMED_NVC0(push, NVC0_3D(ZCULL_REGION), 0x3f);
       nvc0->state.zcull.id = 0;
    }
@@ -751,6 +776,7 @@ nvc0_clear_depth_stencil_internal(struct pipe_context *pipe,
       IMMED_NVC0(push, NVC0_3D(COND_MODE), nvc0->cond_condmode);
 
    nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static void
@@ -824,7 +850,6 @@ nvc0_zcull_validate_fb(struct nvc0_context *nvc0)
       nvc0_zcull_disable(nvc0);
 }
 
-/* For writes to a resource that don't go through the bound framebuffer. */
 void
 nvc0_zcull_resource_written(struct nvc0_context *nvc0,
                             struct pipe_resource *res)
@@ -833,9 +858,7 @@ nvc0_zcull_resource_written(struct nvc0_context *nvc0,
       return;
 
    simple_mtx_lock(&nvc0->screen->state_lock);
-   nv50_miptree(res)->zcull_id = 0;
-   if (nvc0->framebuffer.zsbuf.texture == res)
-      nvc0->dirty_3d |= NVC0_NEW_3D_FRAMEBUFFER;
+   nvc0_zcull_resource_written_locked(nvc0, res);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
@@ -1479,8 +1502,12 @@ nvc0_blitctx_post_blit(struct nvc0_blitctx *blit)
    nvc0->min_samples = blit->saved.min_samples;
    nvc0->window_rect = blit->saved.window_rect;
 
-   pipe_sampler_view_reference(&nvc0->textures[4][0], NULL);
-   pipe_sampler_view_reference(&nvc0->textures[4][1], NULL);
+   /* Nothing else has a reference to these. Dropping it the usual way would
+    * take state_lock, which the caller holds. */
+   for (s = 0; s < 2; ++s) {
+      if (nvc0->textures[4][s])
+         nvc0_sampler_view_destroy_locked(nvc0, nvc0->textures[4][s]);
+   }
 
    for (s = 0; s <= 4; ++s) {
       nvc0->num_textures[s] = blit->saved.num_textures[s];
@@ -1497,8 +1524,8 @@ nvc0_blitctx_post_blit(struct nvc0_blitctx *blit)
    nvc0->samplers_dirty[4] |= 3;
 
    if (nvc0->cond_query && !blit->render_condition_enable)
-      nvc0->base.pipe.render_condition(&nvc0->base.pipe, nvc0->cond_query,
-                                       nvc0->cond_cond, nvc0->cond_mode);
+      nvc0_render_condition_locked(nvc0, nvc0->cond_query, nvc0->cond_cond,
+                                   nvc0->cond_mode);
 
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX_TMP);
    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEXT);

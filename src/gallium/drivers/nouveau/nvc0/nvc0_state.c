@@ -444,14 +444,18 @@ nvc0_zsa_state_delete(struct pipe_context *pipe, void *hwcso)
 static void
 nvc0_sampler_state_delete(struct pipe_context *pipe, void *hwcso)
 {
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
    unsigned s, i;
 
    for (s = 0; s < 6; ++s)
-      for (i = 0; i < nvc0_context(pipe)->num_samplers[s]; ++i)
-         if (nvc0_context(pipe)->samplers[s][i] == hwcso)
-            nvc0_context(pipe)->samplers[s][i] = NULL;
+      for (i = 0; i < nvc0->num_samplers[s]; ++i)
+         if (nvc0->samplers[s][i] == hwcso)
+            nvc0->samplers[s][i] = NULL;
 
-   nvc0_screen_tsc_free(nvc0_context(pipe)->screen, nv50_tsc_entry(hwcso));
+   /* Other contexts allocate from the same table. */
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_screen_tsc_free(nvc0->screen, nv50_tsc_entry(hwcso));
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 
    FREE(hwcso);
 }
@@ -478,8 +482,11 @@ nvc0_stage_sampler_states_bind(struct nvc0_context *nvc0,
       nvc0->samplers_dirty[s] |= 1 << i;
 
       nvc0->samplers[s][i] = hwcso;
-      if (old)
+      if (old) {
+         simple_mtx_lock(&nvc0->screen->state_lock);
          nvc0_screen_tsc_unlock(nvc0->screen, old);
+         simple_mtx_unlock(&nvc0->screen->state_lock);
+      }
    }
    if (nr >= nvc0->num_samplers[s]) {
       unsigned new_nr = highest_found + 1;
@@ -511,15 +518,31 @@ nvc0_bind_sampler_states(struct pipe_context *pipe,
 
 
 /* NOTE: only called when not referenced anywhere, won't be bound */
+void
+nvc0_sampler_view_destroy_locked(struct nvc0_context *nvc0,
+                                 struct pipe_sampler_view *view)
+{
+   /* Other contexts allocate from the same table. */
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
+
+   pipe_resource_reference(&view->texture, NULL);
+
+   nvc0_screen_tic_free(nvc0->screen, nv50_tic_entry(view));
+
+   FREE(nv50_tic_entry(view));
+}
+
 static void
 nvc0_sampler_view_destroy(struct pipe_context *pipe,
                           struct pipe_sampler_view *view)
 {
+   struct nvc0_context *nvc0 = nvc0_context(pipe);
+
    pipe_resource_reference(&view->texture, NULL);
 
-   nvc0_screen_tic_free(nvc0_context(pipe)->screen, nv50_tic_entry(view));
-
-   FREE(nv50_tic_entry(view));
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_sampler_view_destroy_locked(nvc0, view);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
 }
 
 static inline bool
@@ -552,11 +575,13 @@ nvc0_stage_set_sampler_views(struct nvc0_context *nvc0, int s,
       }
 
       if (old) {
+         simple_mtx_lock(&nvc0->screen->state_lock);
          if (s == 5)
             nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_TEX(i));
          else
             nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEX(s, i));
          nvc0_screen_tic_unlock(nvc0->screen, old);
+         simple_mtx_unlock(&nvc0->screen->state_lock);
       }
 
       pipe_sampler_view_reference(&nvc0->textures[s][i], view);
@@ -566,11 +591,13 @@ nvc0_stage_set_sampler_views(struct nvc0_context *nvc0, int s,
       struct nv50_tic_entry *old = nv50_tic_entry(nvc0->textures[s][i]);
       if (old) {
          changed = true;
+         simple_mtx_lock(&nvc0->screen->state_lock);
          if (s == 5)
             nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_TEX(i));
          else
             nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEX(s, i));
          nvc0_screen_tic_unlock(nvc0->screen, old);
+         simple_mtx_unlock(&nvc0->screen->state_lock);
          pipe_sampler_view_reference(&nvc0->textures[s][i], NULL);
       }
    }
@@ -827,7 +854,7 @@ nvc0_set_constant_buffer(struct pipe_context *pipe,
          nvc0->constbuf[s][i].u.buf = NULL;
       else
       if (nvc0->constbuf[s][i].u.buf)
-         nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_CB(i));
+         nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_CB(i));
 
       nvc0->dirty_cp |= NVC0_NEW_CP_CONSTBUF;
    } else {
@@ -835,7 +862,7 @@ nvc0_set_constant_buffer(struct pipe_context *pipe,
          nvc0->constbuf[s][i].u.buf = NULL;
       else
       if (nvc0->constbuf[s][i].u.buf)
-         nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_CB(s, i));
+         nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_CB(s, i));
 
       nvc0->dirty_3d |= NVC0_NEW_3D_CONSTBUF;
    }
@@ -932,7 +959,7 @@ nvc0_set_framebuffer_state(struct pipe_context *pipe,
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
-    nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_FB);
+    nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_FB);
 
     nvc0_framebuffer_init(pipe, fb, nvc0->fb_cbufs, &nvc0->fb_zsbuf);
     util_copy_framebuffer_state(&nvc0->framebuffer, fb);
@@ -1082,7 +1109,7 @@ nvc0_set_vertex_buffers(struct pipe_context *pipe,
     }
 
     if (resources_changed)
-       nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
+       nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
     else if (same_count && offsets_changed) {
        /* Streaming uploads commonly only move the attribute offsets while
         * keeping the same VBOs. Reference counts and coherence flags cannot
@@ -1123,7 +1150,7 @@ nvc0_vertex_state_bind(struct pipe_context *pipe, void *hwcso)
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
     if (nvc0->vertex != hwcso)
-       nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
+       nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
 
     nvc0->vertex = hwcso;
     nvc0->dirty_3d |= NVC0_NEW_3D_VERTEX;
@@ -1167,9 +1194,13 @@ nvc0_so_target_save_offset(struct pipe_context *pipe,
    struct nvc0_so_target *targ = nvc0_so_target(ptarg);
 
    if (*serialize) {
+      struct nvc0_context *nvc0 = nvc0_context(pipe);
+
       *serialize = false;
-      PUSH_SPACE(nvc0_context(pipe)->base.pushbuf, 1);
-      IMMED_NVC0(nvc0_context(pipe)->base.pushbuf, NVC0_3D(SERIALIZE), 0);
+      simple_mtx_lock(&nvc0->screen->state_lock);
+      PUSH_SPACE(nvc0->base.pushbuf, 1);
+      IMMED_NVC0(nvc0->base.pushbuf, NVC0_3D(SERIALIZE), 0);
+      simple_mtx_unlock(&nvc0->screen->state_lock);
 
       NOUVEAU_DRV_STAT(nouveau_screen(pipe->screen), gpu_serialize_count, 1);
    }
@@ -1227,7 +1258,7 @@ nvc0_set_transform_feedback_targets(struct pipe_context *pipe,
    nvc0->num_tfbbufs = num_targets;
 
    if (nvc0->tfbbuf_dirty) {
-      nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TFB);
+      nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_TFB);
       nvc0->dirty_3d |= NVC0_NEW_3D_TFB_TARGETS;
    }
 }
@@ -1284,7 +1315,9 @@ nvc0_bind_images_range(struct nvc0_context *nvc0, const unsigned s,
             if (nvc0->images_tic[s][i]) {
                struct nv50_tic_entry *old =
                   nv50_tic_entry(nvc0->images_tic[s][i]);
+               simple_mtx_lock(&nvc0->screen->state_lock);
                nvc0_screen_tic_unlock(nvc0->screen, old);
+               simple_mtx_unlock(&nvc0->screen->state_lock);
                pipe_sampler_view_reference(&nvc0->images_tic[s][i], NULL);
             }
 
@@ -1304,7 +1337,9 @@ nvc0_bind_images_range(struct nvc0_context *nvc0, const unsigned s,
          if (nvc0->screen->base.class_3d >= GM107_3D_CLASS) {
             struct nv50_tic_entry *old = nv50_tic_entry(nvc0->images_tic[s][i]);
             if (old) {
+               simple_mtx_lock(&nvc0->screen->state_lock);
                nvc0_screen_tic_unlock(nvc0->screen, old);
+               simple_mtx_unlock(&nvc0->screen->state_lock);
                pipe_sampler_view_reference(&nvc0->images_tic[s][i], NULL);
             }
          }
@@ -1314,9 +1349,9 @@ nvc0_bind_images_range(struct nvc0_context *nvc0, const unsigned s,
    nvc0->images_dirty[s] |= mask;
 
    if (s == 5)
-      nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_SUF);
+      nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_SUF);
    else
-      nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_SUF);
+      nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_SUF);
 
    return true;
 }
@@ -1384,9 +1419,9 @@ nvc0_bind_buffers_range(struct nvc0_context *nvc0, const unsigned t,
    nvc0->buffers_dirty[t] |= mask;
 
    if (t == 5)
-      nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_BUF);
+      nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_BUF);
    else
-      nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BUF);
+      nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_BUF);
 
    return true;
 }
@@ -1460,7 +1495,7 @@ nvc0_set_global_bindings(struct pipe_context *pipe,
          pipe_resource_reference(&ptr[i], NULL);
    }
 
-   nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_GLOBAL);
+   nvc0_bufctx_reset(nvc0, nvc0->bufctx_cp, NVC0_BIND_CP_GLOBAL);
 
    nvc0->dirty_cp |= NVC0_NEW_CP_GLOBALS;
 }
