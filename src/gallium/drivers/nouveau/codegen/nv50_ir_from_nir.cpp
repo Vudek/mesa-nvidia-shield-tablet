@@ -3424,15 +3424,17 @@ Converter::run()
 
    NIR_PASS(_, nir, nir_lower_tex, &tex_options);
 
+   /* This only recognizes constant divisors as long as they aren't split into
+    * scalars.
+    */
+   NIR_PASS(_, nir, nir_opt_idiv_const, 32);
+
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
 
    NIR_PASS(_, nir, nir_lower_frexp);
 
-   /*TODO: improve this lowering/optimisation loop so that we can use
-    *      nir_opt_idiv_const effectively before this.
-    */
    nir_lower_idiv_options idiv_options = {
       .allow_fp16 = true,
    };
