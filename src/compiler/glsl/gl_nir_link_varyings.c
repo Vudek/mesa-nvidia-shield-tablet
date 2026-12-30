@@ -1525,7 +1525,7 @@ create_xfb_varying_names(void *mem_ctx, const struct glsl_type *t, char **name,
       size_t new_length = name_length;
 
       assert(ifc_member_name && ifc_member_t);
-      ralloc_asprintf_rewrite_tail(name, &new_length, ".%s", ifc_member_name);
+      link_util_append_field(name, &new_length, ifc_member_name);
 
       create_xfb_varying_names(mem_ctx, ifc_member_t, name, new_length, count,
                                NULL, NULL, varying_names);
@@ -1534,7 +1534,7 @@ create_xfb_varying_names(void *mem_ctx, const struct glsl_type *t, char **name,
          const char *field = glsl_get_struct_elem_name(t, i);
          size_t new_length = name_length;
 
-         ralloc_asprintf_rewrite_tail(name, &new_length, ".%s", field);
+         link_util_append_field(name, &new_length, field);
 
          create_xfb_varying_names(mem_ctx, glsl_get_struct_field(t, i), name,
                                   new_length, count, NULL, NULL,
@@ -1547,7 +1547,7 @@ create_xfb_varying_names(void *mem_ctx, const struct glsl_type *t, char **name,
          size_t new_length = name_length;
 
          /* Append the subscript to the current variable name */
-         ralloc_asprintf_rewrite_tail(name, &new_length, "[%u]", i);
+         link_util_append_index(name, &new_length, i);
 
          create_xfb_varying_names(mem_ctx, glsl_get_array_element(t), name,
                                   new_length, count, ifc_member_name,
@@ -3170,8 +3170,7 @@ tfeedback_candidate_generator(struct tfeedback_candidate_generator_state *state,
    switch (glsl_get_base_type(type)) {
    case GLSL_TYPE_INTERFACE:
       if (named_ifc_member) {
-         ralloc_asprintf_rewrite_tail(name, &name_length, ".%s",
-                                      named_ifc_member->name);
+         link_util_append_field(name, &name_length, named_ifc_member->name);
          tfeedback_candidate_generator(state, name, name_length,
                                        named_ifc_member->type, NULL);
          return;
@@ -3183,8 +3182,8 @@ tfeedback_candidate_generator(struct tfeedback_candidate_generator_state *state,
 
          /* Append '.field' to the current variable name. */
          if (name) {
-            ralloc_asprintf_rewrite_tail(name, &new_length, ".%s",
-                                         glsl_get_struct_elem_name(type, i));
+            link_util_append_field(name, &new_length,
+                                   glsl_get_struct_elem_name(type, i));
          }
 
          tfeedback_candidate_generator(state, name, new_length,
@@ -3201,7 +3200,7 @@ tfeedback_candidate_generator(struct tfeedback_candidate_generator_state *state,
             size_t new_length = name_length;
 
             /* Append the subscript to the current variable name */
-            ralloc_asprintf_rewrite_tail(name, &new_length, "[%u]", i);
+            link_util_append_index(name, &new_length, i);
 
             tfeedback_candidate_generator(state, name, new_length,
                                           glsl_get_array_element(type),

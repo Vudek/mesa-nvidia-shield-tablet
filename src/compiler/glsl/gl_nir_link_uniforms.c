@@ -1086,15 +1086,15 @@ find_and_update_named_uniform_storage(const struct gl_constants *consts,
 
             /* Append '.field' to the current variable name. */
             if (name) {
-               ralloc_asprintf_rewrite_tail(name, &new_length, ".%s",
-                                            glsl_get_struct_elem_name(type, i));
+               link_util_append_field(name, &new_length,
+                                      glsl_get_struct_elem_name(type, i));
             }
          } else {
             field_type = glsl_get_array_element(type);
 
             /* Append the subscript to the current variable name */
             if (name)
-               ralloc_asprintf_rewrite_tail(name, &new_length, "[%u]", i);
+               link_util_append_index(name, &new_length, i);
          }
 
          find_and_update_named_uniform_storage(consts, prog, state, var,
@@ -1457,8 +1457,8 @@ nir_link_uniform(const struct gl_constants *consts,
 
             /* Append '.field' to the current variable name. */
             if (name) {
-               ralloc_asprintf_rewrite_tail(name, &new_length, ".%s",
-                                            glsl_get_struct_elem_name(type, i));
+               link_util_append_field(name, &new_length,
+                                      glsl_get_struct_elem_name(type, i));
             }
 
 
@@ -1480,7 +1480,7 @@ nir_link_uniform(const struct gl_constants *consts,
 
             /* Append the subscript to the current variable name */
             if (name)
-               ralloc_asprintf_rewrite_tail(name, &new_length, "[%u]", i);
+               link_util_append_index(name, &new_length, i);
          }
 
          int entries = nir_link_uniform(consts, prog, stage_program, stage,

@@ -421,6 +421,43 @@ link_util_calculate_subroutine_compat(struct gl_shader_program *prog)
    }
 }
 
+void
+link_util_append_name(char **name, size_t *length, const char *str)
+{
+   if (unlikely(!*name || !str)) {
+      ralloc_asprintf_rewrite_tail(name, length, "%s", str ? str : "(null)");
+      return;
+   }
+
+   const size_t str_length = strlen(str);
+   if (ralloc_str_append(name, str, *length, str_length))
+      *length += str_length;
+}
+
+void
+link_util_append_field(char **name, size_t *length, const char *field)
+{
+   link_util_append_name(name, length, ".");
+   link_util_append_name(name, length, field);
+}
+
+void
+link_util_append_index(char **name, size_t *length, unsigned index)
+{
+   char str[16];
+   char *start = str + sizeof(str) - 1;
+
+   *start = '\0';
+   *--start = ']';
+   do {
+      *--start = '0' + index % 10;
+      index /= 10;
+   } while (index);
+   *--start = '[';
+
+   link_util_append_name(name, length, start);
+}
+
 const char *
 interpolation_string(unsigned interpolation)
 {

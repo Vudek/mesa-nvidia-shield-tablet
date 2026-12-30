@@ -3026,15 +3026,15 @@ reserve_explicit_locations(struct gl_shader_program *prog,
 
             /* Append '.field' to the current variable name. */
             if (var_name) {
-               ralloc_asprintf_rewrite_tail(var_name, &new_length, ".%s",
-                                            glsl_get_struct_elem_name(type, i));
+               link_util_append_field(var_name, &new_length,
+                                      glsl_get_struct_elem_name(type, i));
             }
          } else {
             field_type = glsl_get_array_element(type);
 
             /* Append the subscript to the current variable name */
             if (var_name)
-               ralloc_asprintf_rewrite_tail(var_name, &new_length, "[%u]", i);
+               link_util_append_index(var_name, &new_length, i);
          }
 
          int entries = reserve_explicit_locations(prog, map, field_type,

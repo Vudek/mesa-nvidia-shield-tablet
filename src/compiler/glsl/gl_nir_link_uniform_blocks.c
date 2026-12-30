@@ -561,9 +561,12 @@ iterate_type_fill_variables(void *mem_ctx, char **name,
 
          /* Append '.field' to the current variable name. */
          if (*name) {
-            ralloc_asprintf_rewrite_tail(name, &new_length,
-                                         has_block_name ? ".%s" : "%s",
-                                         glsl_get_struct_elem_name(type, i));
+            const char *field = glsl_get_struct_elem_name(type, i);
+
+            if (has_block_name)
+               link_util_append_field(name, &new_length, field);
+            else
+               link_util_append_name(name, &new_length, field);
          }
 
          /* The layout of structures at the top level of the block is set
@@ -583,7 +586,7 @@ iterate_type_fill_variables(void *mem_ctx, char **name,
 
          /* Append the subscript to the current variable name */
          if (*name) {
-            ralloc_asprintf_rewrite_tail(name, &new_length, "[%u]", i);
+            link_util_append_index(name, &new_length, i);
          }
       }
 
@@ -1145,7 +1148,7 @@ fill_block_array(struct uniform_block_array_elements *ub_array,
 
       unsigned int element_idx = ub_array->array_elements[j];
       /* Append the subscript to the current variable name */
-      ralloc_asprintf_rewrite_tail(name, &new_length, "[%u]", element_idx);
+      link_util_append_index(name, &new_length, element_idx);
 
       if (ub_array->array) {
          unsigned binding_stride = binding_offset +

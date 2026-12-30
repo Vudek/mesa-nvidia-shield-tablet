@@ -129,6 +129,19 @@ link_util_check_uniform_resources(const struct gl_constants *consts,
 void
 link_util_calculate_subroutine_compat(struct gl_shader_program *prog);
 
+/* These append a string, ".field" or "[index]" to a name that is "length"
+ * characters long, replace what was after that, and update the length. They do
+ * the same as ralloc_asprintf_rewrite_tail, but faster.
+ */
+void
+link_util_append_name(char **name, size_t *length, const char *str);
+
+void
+link_util_append_field(char **name, size_t *length, const char *field);
+
+void
+link_util_append_index(char **name, size_t *length, unsigned index);
+
 void
 resource_name_updated(struct gl_resource_name *name);
 
