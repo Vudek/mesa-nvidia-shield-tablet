@@ -378,6 +378,7 @@ MUST_CHECK bool nvc0_default_kick_notify(struct nouveau_context *);
 void nvc0_batch_flush(struct nvc0_context *);
 void nvc0_screen_submit_fence(struct nouveau_fence *);
 void nvc0_batch_flush_locked(struct nvc0_context *);
+void nvc0_release_current_context(struct nvc0_screen *);
 void nvc0_batch_release_buffers(struct nvc0_context *);
 bool nvc0_batch_prepare(struct nvc0_context *, bool batchable);
 void nvc0_batch_add(struct nvc0_context *);

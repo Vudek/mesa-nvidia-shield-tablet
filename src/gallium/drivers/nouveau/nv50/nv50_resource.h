@@ -62,6 +62,7 @@ struct nv50_miptree {
    uint8_t ms_y;
    uint8_t ms_mode;
    uint32_t zcull_id; /* see nvc0_graph_state::zcull */
+   uint64_t replaced_address; /* see nvc0_miptree_decompress() */
 };
 
 static inline struct nv50_miptree *

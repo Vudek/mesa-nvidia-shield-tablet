@@ -2092,6 +2092,8 @@ static void
 nvc0_flush_resource(struct pipe_context *ctx,
                     struct pipe_resource *resource)
 {
+   if (resource->target != PIPE_BUFFER)
+      nvc0_miptree_decompress(nvc0_context(ctx), nv50_miptree(resource));
 }
 
 bool
