@@ -814,6 +814,35 @@ nvc0_validate_fbread(struct nvc0_context *nvc0)
    }
 }
 
+/* The storage of the bound resources may have been replaced and freed by
+ * another context. All of these are added again by the validation.
+ */
+static void
+nvc0_release_bindings(struct nvc0_context *nvc0)
+{
+   unsigned s, i;
+
+   for (s = 0; s < 5; ++s) {
+      for (i = 0; i < nvc0->num_textures[s]; ++i)
+         nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TEX(s, i));
+      u_foreach_bit(b, nvc0->constbuf_valid[s])
+         nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_CB(s, b));
+   }
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_FB);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_VTX);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TFB);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_SUF);
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_BUF);
+
+   for (i = 0; i < nvc0->num_textures[5]; ++i)
+      nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_TEX(i));
+   u_foreach_bit(b, nvc0->constbuf_valid[5])
+      nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_CB(b));
+   nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_SUF);
+   nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_GLOBAL);
+   nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_BUF);
+}
+
 static void
 nvc0_switch_pipe_context(struct nvc0_context *ctx_to)
 {
@@ -840,6 +869,8 @@ nvc0_switch_pipe_context(struct nvc0_context *ctx_to)
       ctx_to->buffers_dirty[s]  = ~0;
       ctx_to->images_dirty[s]   = (1 << NVC0_MAX_IMAGES) - 1;
    }
+
+   nvc0_release_bindings(ctx_to);
 
    /* Reset tfb as the shader that owns it may have been deleted. */
    ctx_to->state.tfb = NULL;

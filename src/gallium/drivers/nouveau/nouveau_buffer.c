@@ -150,6 +150,53 @@ nouveau_buffer_reallocate(struct nouveau_screen *screen,
    return nouveau_buffer_allocate(screen, buf, domain);
 }
 
+/* Give the buffer new memory. The contents are undefined afterwards. If there's
+ * no memory left, it keeps the old one.
+ */
+static void
+nouveau_buffer_replace_storage(struct nouveau_context *nv,
+                               struct nv04_resource *buf)
+{
+   /* any references inside a context possible ? */
+   const int ref = buf->base.reference.count - 1;
+   struct nv04_resource next = { .base = buf->base };
+   struct nv04_resource old;
+
+   if (buf->domain && !nouveau_buffer_allocate(nv->screen, &next, buf->domain))
+      return;
+
+   /* Other contexts can have it bound and draw at the same time. */
+   if (nv->batch_lock)
+      simple_mtx_lock(nv->batch_lock);
+
+   if (ref > 0 && nv->release_other_context)
+      nv->release_other_context(nv);
+
+   old = *buf;
+   buf->fence = NULL;
+   buf->fence_wr = NULL;
+   buf->status &= NOUVEAU_BUFFER_STATUS_REALLOC_MASK;
+   if (buf->domain) {
+      buf->bo = next.bo;
+      buf->mm = next.mm;
+      buf->offset = next.offset;
+      buf->address = next.address;
+      buf->domain = next.domain;
+   }
+   util_range_set_empty(&buf->valid_buffer_range);
+
+   if (nv->batch_lock)
+      simple_mtx_unlock(nv->batch_lock);
+
+   if (ref > 0)
+      nv->invalidate_resource_storage(nv, &buf->base, ref);
+
+   if (old.domain)
+      nouveau_buffer_release_gpu_storage(&old);
+   nouveau_fence_ref(NULL, &old.fence, nv->screen);
+   nouveau_fence_ref(NULL, &old.fence_wr, nv->screen);
+}
+
 void
 nouveau_buffer_destroy(struct pipe_screen *pscreen,
                        struct pipe_resource *presource)
@@ -675,12 +722,8 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
 
    /* At this point, buf->domain == GART */
 
-   if (nouveau_buffer_should_discard(buf, usage)) {
-      int ref = buf->base.reference.count - 1;
-      nouveau_buffer_reallocate(nv->screen, buf, buf->domain);
-      if (ref > 0) /* any references inside context possible ? */
-         nv->invalidate_resource_storage(nv, &buf->base, ref);
-   }
+   if (nouveau_buffer_should_discard(buf, usage))
+      nouveau_buffer_replace_storage(nv, buf);
 
    /* Note that nouveau_bo_map ends up doing a nouveau_bo_wait with the
     * relevant flags. If buf->mm is set, that means this resource is part of a
@@ -1184,7 +1227,6 @@ nouveau_buffer_invalidate(struct pipe_context *pipe,
 {
    struct nouveau_context *nv = nouveau_context(pipe);
    struct nv04_resource *buf = nv04_resource(resource);
-   int ref = buf->base.reference.count - 1;
 
    assert(!(buf->status & NOUVEAU_BUFFER_STATUS_USER_PTR));
 
@@ -1199,9 +1241,7 @@ nouveau_buffer_invalidate(struct pipe_context *pipe,
    if (buf->mm && !nouveau_buffer_busy(buf, PIPE_MAP_WRITE)) {
       util_range_set_empty(&buf->valid_buffer_range);
    } else {
-      nouveau_buffer_reallocate(nv->screen, buf, buf->domain);
-      if (ref > 0) /* any references inside context possible ? */
-         nv->invalidate_resource_storage(nv, &buf->base, ref);
+      nouveau_buffer_replace_storage(nv, buf);
    }
 }
 

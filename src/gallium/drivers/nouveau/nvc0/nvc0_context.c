@@ -454,6 +454,17 @@ nvc0_context_unreference_resources(struct nvc0_context *nvc0)
       nvc0->base.pipe.delete_tcs_state(&nvc0->base.pipe, nvc0->tcp_empty);
 }
 
+/* Afterwards no context is the current one. */
+static void
+nvc0_screen_save_state(struct nvc0_screen *screen)
+{
+   simple_mtx_assert_locked(&screen->state_lock);
+
+   screen->save_state = screen->cur_ctx->state;
+   screen->save_state.tfb = NULL;
+   screen->cur_ctx = NULL;
+}
+
 static void
 nvc0_destroy(struct pipe_context *pipe)
 {
@@ -462,11 +473,8 @@ nvc0_destroy(struct pipe_context *pipe)
    nvc0_batch_flush(nvc0);
 
    simple_mtx_lock(&nvc0->screen->state_lock);
-   if (nvc0->screen->cur_ctx == nvc0) {
-      nvc0->screen->cur_ctx = NULL;
-      nvc0->screen->save_state = nvc0->state;
-      nvc0->screen->save_state.tfb = NULL;
-   }
+   if (nvc0->screen->cur_ctx == nvc0)
+      nvc0_screen_save_state(nvc0->screen);
    simple_mtx_unlock(&nvc0->screen->state_lock);
 
    if (nvc0->base.pipe.stream_uploader)
@@ -532,6 +540,23 @@ nvc0_default_kick_notify(struct nouveau_context *context)
 
    nvc0->state.flushed = true;
    return true;
+}
+
+/* A context looks up all of its resources again when it becomes the current
+ * one, see nvc0_switch_pipe_context().
+ */
+static void
+nvc0_release_other_context(struct nouveau_context *ctx)
+{
+   struct nvc0_context *nvc0 = nvc0_context(&ctx->pipe);
+   struct nvc0_screen *screen = nvc0->screen;
+
+   simple_mtx_assert_locked(&screen->state_lock);
+
+   if (screen->cur_ctx && screen->cur_ctx != nvc0) {
+      nvc0_batch_flush_locked(screen->cur_ctx);
+      nvc0_screen_save_state(screen);
+   }
 }
 
 static int
@@ -727,6 +752,7 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
    list_inithead(&nvc0->img_head);
 
    nvc0->base.invalidate_resource_storage = nvc0_invalidate_resource_storage;
+   nvc0->base.release_other_context = nvc0_release_other_context;
 
    pipe->create_video_codec = nvc0_create_decoder;
    pipe->create_video_buffer = nvc0_video_buffer_create;
