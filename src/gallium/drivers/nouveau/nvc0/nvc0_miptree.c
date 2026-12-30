@@ -227,15 +227,21 @@ nvc0_mt_choose_storage_type(struct pipe_screen *pscreen,
    if (unlikely(mt->base.base.flags & NOUVEAU_RESOURCE_FLAG_LINEAR))
       return 0;
 
+   /* Only the GPU can read compressed images on Tegra K1, and the kernel can't
+    * share them.
+    */
+   if (nouveau_screen(pscreen)->device->chipset == 0xea &&
+       (mt->base.base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                              PIPE_BIND_DISPLAY_TARGET)))
+      compressed = false;
+
    /* Blending and clears are limited by the memory bandwidth on Tegra K1, so
-    * use color reduction (C32_2CRA) for private 32-bit render targets. It isn't
+    * use color reduction (C32_2CRA) for 32-bit render targets. It isn't
     * lossy here, see nvc0_screen_create(). The kernel uses the uncompressed
     * kind if it can't compress.
     */
    if (compressed && !ms && nouveau_screen(pscreen)->device->chipset == 0xea &&
        (mt->base.base.bind & PIPE_BIND_RENDER_TARGET) &&
-       !(mt->base.base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
-                               PIPE_BIND_DISPLAY_TARGET)) &&
        !util_format_is_depth_or_stencil(mt->base.base.format) &&
        util_format_get_blocksizebits(mt->base.base.format) == 32)
       return 0xdb;
