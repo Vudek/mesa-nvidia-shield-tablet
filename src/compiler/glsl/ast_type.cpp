@@ -898,10 +898,20 @@ ast_type_qualifier::push_to_global(YYLTYPE *loc,
    if (this->flags.q.xfb_stride) {
       this->flags.q.xfb_stride = 0;
 
+      /* merge_qualifier doesn't set this in stages without transform feedback. */
+      if (!this->xfb_stride)
+         return true;
+
       unsigned buff_idx;
       if (process_qualifier_constant(state, loc, "xfb_buffer",
                                      this->xfb_buffer, &buff_idx)) {
-         if (state->out_qualifier->out_xfb_stride[buff_idx]) {
+         if (buff_idx >= ARRAY_SIZE(state->out_qualifier->out_xfb_stride)) {
+            _mesa_glsl_error(loc, state,
+                             "invalid xfb_buffer specified %u is larger than "
+                             "MAX_TRANSFORM_FEEDBACK_BUFFERS - 1 (%u).",
+                             buff_idx,
+                             state->Const.MaxTransformFeedbackBuffers - 1);
+         } else if (state->out_qualifier->out_xfb_stride[buff_idx]) {
             state->out_qualifier->out_xfb_stride[buff_idx]->merge_qualifier(
                new(state->linalloc) ast_layout_expression(*loc,
                                                           this->xfb_stride));
