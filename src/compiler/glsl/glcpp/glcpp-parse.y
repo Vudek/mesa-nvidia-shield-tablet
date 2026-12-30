@@ -174,6 +174,14 @@ glcpp_parser_copy_defines(const void *key, void *data, void *closure);
 static void
 add_builtin_define(glcpp_parser_t *parser, const char *name, int value);
 
+static void
+_insert_define(glcpp_parser_t *parser, const char *identifier, macro_t *macro)
+{
+   _mesa_hash_table_insert(parser->defines, identifier, macro);
+   parser->define_filter[identifier[0] & 63] |=
+      BITFIELD64_BIT(strlen(identifier) & 63);
+}
+
 %}
 
 %define api.pure
@@ -1517,6 +1525,7 @@ glcpp_parser_create(struct gl_context *gl_ctx,
    glcpp_lex_init_extra (parser, &parser->scanner);
    parser->defines = _mesa_hash_table_create(NULL, _mesa_hash_string,
                                              _mesa_key_string_equal);
+   memset(parser->define_filter, 0, sizeof(parser->define_filter));
    parser->linalloc = linear_context(parser);
    parser->active = NULL;
    parser->lexing_directive = 0;
@@ -2316,7 +2325,7 @@ _define_object_macro(glcpp_parser_t *parser, YYLTYPE *loc,
       glcpp_error (loc, parser, "Redefinition of macro %s\n",  identifier);
    }
 
-   _mesa_hash_table_insert (parser->defines, identifier, macro);
+   _insert_define(parser, identifier, macro);
 }
 
 void
@@ -2351,7 +2360,7 @@ _define_function_macro(glcpp_parser_t *parser, YYLTYPE *loc,
       glcpp_error (loc, parser, "Redefinition of macro %s\n", identifier);
    }
 
-   _mesa_hash_table_insert(parser->defines, identifier, macro);
+   _insert_define(parser, identifier, macro);
 }
 
 static int
@@ -2605,5 +2614,5 @@ glcpp_parser_copy_defines(const void *key, void *data, void *closure)
                   identifier);
    }
 
-   _mesa_hash_table_insert(di->parser->defines, identifier, macro);
+   _insert_define(di->parser, identifier, macro);
 }

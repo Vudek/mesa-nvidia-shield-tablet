@@ -28,6 +28,8 @@
 
 #include "glcpp.h"
 #include "glcpp-parse.h"
+#include "util/macros.h"
+#include "util/hash_table.h"
 
 /* Flex annoyingly generates some functions without making them
  * static. Let's declare them here. */
@@ -164,6 +166,198 @@ glcpp_lex_update_state_per_token (glcpp_parser_t *parser, int token)
 	}
 }
 
+enum plain_class {
+	PLAIN_NOT = 0,	/* anything that needs the real lexer */
+	PLAIN_CHAR,
+	PLAIN_LETTER,
+	PLAIN_DIGIT,
+	PLAIN_SPACE,
+	PLAIN_NEWLINE,
+	PLAIN_SLASH,
+};
+
+static const uint8_t plain_classes[256] = {
+	['a'] = PLAIN_LETTER, ['b'] = PLAIN_LETTER, ['c'] = PLAIN_LETTER,
+	['d'] = PLAIN_LETTER, ['e'] = PLAIN_LETTER, ['f'] = PLAIN_LETTER,
+	['g'] = PLAIN_LETTER, ['h'] = PLAIN_LETTER, ['i'] = PLAIN_LETTER,
+	['j'] = PLAIN_LETTER, ['k'] = PLAIN_LETTER, ['l'] = PLAIN_LETTER,
+	['m'] = PLAIN_LETTER, ['n'] = PLAIN_LETTER, ['o'] = PLAIN_LETTER,
+	['p'] = PLAIN_LETTER, ['q'] = PLAIN_LETTER, ['r'] = PLAIN_LETTER,
+	['s'] = PLAIN_LETTER, ['t'] = PLAIN_LETTER, ['u'] = PLAIN_LETTER,
+	['v'] = PLAIN_LETTER, ['w'] = PLAIN_LETTER, ['x'] = PLAIN_LETTER,
+	['y'] = PLAIN_LETTER, ['z'] = PLAIN_LETTER,
+	['A'] = PLAIN_LETTER, ['B'] = PLAIN_LETTER, ['C'] = PLAIN_LETTER,
+	['D'] = PLAIN_LETTER, ['E'] = PLAIN_LETTER, ['F'] = PLAIN_LETTER,
+	['G'] = PLAIN_LETTER, ['H'] = PLAIN_LETTER, ['I'] = PLAIN_LETTER,
+	['J'] = PLAIN_LETTER, ['K'] = PLAIN_LETTER, ['L'] = PLAIN_LETTER,
+	['M'] = PLAIN_LETTER, ['N'] = PLAIN_LETTER, ['O'] = PLAIN_LETTER,
+	['P'] = PLAIN_LETTER, ['Q'] = PLAIN_LETTER, ['R'] = PLAIN_LETTER,
+	['S'] = PLAIN_LETTER, ['T'] = PLAIN_LETTER, ['U'] = PLAIN_LETTER,
+	['V'] = PLAIN_LETTER, ['W'] = PLAIN_LETTER, ['X'] = PLAIN_LETTER,
+	['Y'] = PLAIN_LETTER, ['Z'] = PLAIN_LETTER, ['_'] = PLAIN_LETTER,
+	['0'] = PLAIN_DIGIT, ['1'] = PLAIN_DIGIT, ['2'] = PLAIN_DIGIT,
+	['3'] = PLAIN_DIGIT, ['4'] = PLAIN_DIGIT, ['5'] = PLAIN_DIGIT,
+	['6'] = PLAIN_DIGIT, ['7'] = PLAIN_DIGIT, ['8'] = PLAIN_DIGIT,
+	['9'] = PLAIN_DIGIT,
+	['('] = PLAIN_CHAR, [')'] = PLAIN_CHAR, ['['] = PLAIN_CHAR,
+	[']'] = PLAIN_CHAR, ['{'] = PLAIN_CHAR, ['}'] = PLAIN_CHAR,
+	['.'] = PLAIN_CHAR, [','] = PLAIN_CHAR, [';'] = PLAIN_CHAR,
+	['+'] = PLAIN_CHAR, ['-'] = PLAIN_CHAR, ['*'] = PLAIN_CHAR,
+	['%'] = PLAIN_CHAR, ['='] = PLAIN_CHAR, ['<'] = PLAIN_CHAR,
+	['>'] = PLAIN_CHAR, ['!'] = PLAIN_CHAR, ['&'] = PLAIN_CHAR,
+	['|'] = PLAIN_CHAR, ['^'] = PLAIN_CHAR, ['~'] = PLAIN_CHAR,
+	['?'] = PLAIN_CHAR, [':'] = PLAIN_CHAR,
+	[' '] = PLAIN_SPACE, ['\t'] = PLAIN_SPACE, ['\v'] = PLAIN_SPACE,
+	['\f'] = PLAIN_SPACE,
+	['\n'] = PLAIN_NEWLINE, ['\r'] = PLAIN_NEWLINE,
+	['/'] = PLAIN_SLASH,
+};
+
+/* Whether an identifier may be a macro, or is special in another way. */
+static bool
+plain_line_may_expand (glcpp_parser_t *parser, const char *name, size_t len)
+{
+	char str[64];
+
+	/* __LINE__ and __FILE__ aren't in the hash table */
+	if (len > 1 && name[0] == '_' && name[1] == '_')
+		return true;
+
+	if (len == 7 && memcmp(name, "defined", 7) == 0)
+		return true;
+
+	if (!(parser->define_filter[name[0] & 63] & BITFIELD64_BIT(len & 63)))
+		return false;
+
+	if (len >= sizeof(str))
+		return true;
+
+	memcpy(str, name, len);
+	str[len] = '\0';
+	return _mesa_hash_table_search(parser->defines, str) != NULL;
+}
+
+/* The length of the newline at str, which can have two characters. */
+static inline unsigned
+plain_newline_length (const char *str)
+{
+	return (str[1] == '\r' || str[1] == '\n') && str[1] != str[0] ? 2 : 1;
+}
+
+/* Most lines contain no directive and no macro. All that the parser does with
+ * these is to copy them, with a single space for each sequence of spaces and
+ * comments, and without spaces at the end. Doing this token by token is slow,
+ * so do it here directly.
+ *
+ * This is only called between two lines. "str" points to the first character
+ * of a line. If the parser has to handle this line, returns NULL and does
+ * nothing. Otherwise, writes the line to the output, returns the next one, and
+ * adds the number of lines to "lines".
+ */
+static char *
+glcpp_lex_copy_plain_line (glcpp_parser_t *parser, char *str, int *lines)
+{
+	struct _mesa_string_buffer *out = parser->output;
+	const uint32_t out_length = out->length;
+	const bool skipping = parser->skip_stack &&
+			      parser->skip_stack->type != SKIP_NO_SKIP;
+	/* What has to be copied. "end" is after its last token. */
+	const char *begin = NULL, *end = str;
+	bool space = false;
+	int newlines = 1;
+	uint8_t c;
+
+	while ((c = plain_classes[(uint8_t) *str]) != PLAIN_NEWLINE) {
+		const char *const token = str++;
+
+		switch (c) {
+		case PLAIN_SPACE:
+			space = true;
+			continue;
+
+		case PLAIN_LETTER:
+			while (plain_classes[(uint8_t) *str] == PLAIN_LETTER ||
+			       plain_classes[(uint8_t) *str] == PLAIN_DIGIT)
+				str++;
+			if (!skipping &&
+			    plain_line_may_expand(parser, token, str - token))
+				goto not_plain;
+			break;
+
+		case PLAIN_DIGIT:
+			/* The letters in a number aren't an identifier. */
+			while (plain_classes[(uint8_t) *str] == PLAIN_LETTER ||
+			       plain_classes[(uint8_t) *str] == PLAIN_DIGIT ||
+			       *str == '.')
+				str++;
+			break;
+
+		case PLAIN_SLASH:
+			if (*str == '/') {
+				str += strcspn(str, "\r\n");
+				continue;
+			}
+			if (*str == '*') {
+				char *const close = strstr(str + 1, "*/");
+
+				if (!close)
+					goto not_plain;
+				/* These are printed after the line. */
+				while ((str += strcspn(str, "\r\n")) < close) {
+					str += plain_newline_length(str);
+					newlines++;
+				}
+				str = close + 2;
+				space = true;
+				continue;
+			}
+			break;
+
+		case PLAIN_CHAR:
+			break;
+
+		default:
+			goto not_plain;
+		}
+
+		if (skipping)
+			continue;
+
+		if (space) {
+			/* Go on if there is just one space anyway. */
+			if (token != end + 1 || *end != ' ') {
+				if (begin)
+					_mesa_string_buffer_append_len(out,
+								       begin,
+								       end - begin);
+				_mesa_string_buffer_append_char(out, ' ');
+				begin = token;
+			} else if (!begin) {
+				begin = end;
+			}
+			space = false;
+		} else if (!begin) {
+			begin = token;
+		}
+		end = str;
+	}
+
+	if (begin)
+		_mesa_string_buffer_append_len(out, begin, end - begin);
+	else if (space && !skipping)
+		_mesa_string_buffer_append_char(out, ' ');
+
+	*lines += newlines;
+	while (newlines--)
+		_mesa_string_buffer_append_char(out, '\n');
+
+	return str + plain_newline_length(str);
+
+not_plain:
+	out->length = out_length;
+	out->buf[out_length] = '\0';
+	return NULL;
+}
 
 %}
 
@@ -261,6 +455,25 @@ PATH			["][]^./ _A-Za-z0-9+*%[(){}|&~=!:;,?-]*["]
 		parser->skipping = 1;
 	} else {
 		parser->skipping = 0;
+	}
+
+	/* Copy all following lines that don't need the parser. It has already
+	 * handled everything before. */
+	if (YY_START == INITIAL && parser->last_token_was_newline &&
+	    parser->version_set && parser->space_tokens &&
+	    !parser->newline_as_space && !parser->in_control_line &&
+	    !parser->commented_newlines && !parser->has_new_line_number &&
+	    !parser->has_new_source_number) {
+		char *next;
+
+		*yyg->yy_c_buf_p = yyg->yy_hold_char;
+		while ((next = glcpp_lex_copy_plain_line(parser,
+							 yyg->yy_c_buf_p,
+							 &yylineno))) {
+			yyg->yy_c_buf_p = next;
+			yycolumn = 0;
+		}
+		yyg->yy_hold_char = *yyg->yy_c_buf_p;
 	}
 
 	/* Single-line comments */
