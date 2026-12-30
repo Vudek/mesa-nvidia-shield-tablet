@@ -79,6 +79,13 @@ static bool match_layout_qualifier(const char *s1, const char *s2,
    else
       return strcasecmp(s1, s2);
 }
+
+static ast_type_qualifier *
+new_type_qualifier(_mesa_glsl_parse_state *state)
+{
+   return (ast_type_qualifier *)
+      linear_zalloc_child(state->linalloc, sizeof(ast_type_qualifier));
+}
 %}
 
 %expect 0
@@ -107,7 +114,10 @@ static bool match_layout_qualifier(const char *s1, const char *s2,
    const char *identifier;
    enum yuv_csc_standard csc_standard;
 
-   struct ast_type_qualifier type_qualifier;
+   /* This one is a pointer because it's large, and the parser copies the union
+    * for each token.
+    */
+   struct ast_type_qualifier *type_qualifier;
 
    ast_node *node;
    ast_type_specifier *type_specifier;
@@ -958,7 +968,7 @@ parameter_declaration:
    parameter_qualifier parameter_declarator
    {
       $$ = $2;
-      $$->type->qualifier = $1;
+      $$->type->qualifier = *$1;
       if (!$$->type->qualifier.push_to_global(& @1, state)) {
          YYERROR;
       }
@@ -970,7 +980,7 @@ parameter_declaration:
       $$->set_location(@2);
       $$->type = new(ctx) ast_fully_specified_type();
       $$->type->set_location_range(@1, @2);
-      $$->type->qualifier = $1;
+      $$->type->qualifier = *$1;
       if (!$$->type->qualifier.push_to_global(& @1, state)) {
          YYERROR;
       }
@@ -981,70 +991,70 @@ parameter_declaration:
 parameter_qualifier:
    /* empty */
    {
-      memset(& $$, 0, sizeof($$));
+      $$ = new_type_qualifier(state);
    }
    | CONST_TOK parameter_qualifier
    {
-      if ($2.flags.q.constant)
+      if ($2->flags.q.constant)
          _mesa_glsl_error(&@1, state, "duplicate const qualifier");
 
       $$ = $2;
-      $$.flags.q.constant = 1;
+      $$->flags.q.constant = 1;
    }
    | PRECISE parameter_qualifier
    {
-      if ($2.flags.q.precise)
+      if ($2->flags.q.precise)
          _mesa_glsl_error(&@1, state, "duplicate precise qualifier");
 
       $$ = $2;
-      $$.flags.q.precise = 1;
+      $$->flags.q.precise = 1;
    }
    | parameter_direction_qualifier parameter_qualifier
    {
-      if (($1.flags.q.in || $1.flags.q.out) && ($2.flags.q.in || $2.flags.q.out))
+      if (($1->flags.q.in || $1->flags.q.out) && ($2->flags.q.in || $2->flags.q.out))
          _mesa_glsl_error(&@1, state, "duplicate in/out/inout qualifier");
 
-      if (!state->has_420pack_or_es31() && $2.flags.q.constant)
+      if (!state->has_420pack_or_es31() && $2->flags.q.constant)
          _mesa_glsl_error(&@1, state, "in/out/inout must come after const "
                                       "or precise");
 
       $$ = $1;
-      $$.merge_qualifier(&@1, state, $2, false);
+      $$->merge_qualifier(&@1, state, *$2, false);
    }
    | precision_qualifier parameter_qualifier
    {
-      if ($2.precision != ast_precision_none)
+      if ($2->precision != ast_precision_none)
          _mesa_glsl_error(&@1, state, "duplicate precision qualifier");
 
       if (!state->has_420pack_or_es31() &&
-          $2.flags.i != 0)
+          $2->flags.i != 0)
          _mesa_glsl_error(&@1, state, "precision qualifiers must come last");
 
       $$ = $2;
-      $$.precision = $1;
+      $$->precision = $1;
    }
    | memory_qualifier parameter_qualifier
    {
       $$ = $1;
-      $$.merge_qualifier(&@1, state, $2, false);
+      $$->merge_qualifier(&@1, state, *$2, false);
    }
 
 parameter_direction_qualifier:
    IN_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.in = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.in = 1;
    }
    | OUT_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.out = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.out = 1;
    }
    | INOUT_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.in = 1;
-      $$.flags.q.out = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.in = 1;
+      $$->flags.q.out = 1;
    }
    ;
 
@@ -1188,7 +1198,7 @@ fully_specified_type:
       linear_ctx *ctx = state->linalloc;
       $$ = new(ctx) ast_fully_specified_type();
       $$->set_location_range(@1, @2);
-      $$->qualifier = $1;
+      $$->qualifier = *$1;
       if (!$$->qualifier.push_to_global(& @1, state)) {
          YYERROR;
       }
@@ -1212,7 +1222,7 @@ layout_qualifier_id_list:
    | layout_qualifier_id_list ',' layout_qualifier_id
    {
       $$ = $1;
-      if (!$$.merge_qualifier(& @3, state, $3, true)) {
+      if (!$$->merge_qualifier(& @3, state, *$3, true)) {
          YYERROR;
       }
    }
@@ -1221,19 +1231,19 @@ layout_qualifier_id_list:
 layout_qualifier_id:
    any_identifier
    {
-      memset(& $$, 0, sizeof($$));
+      $$ = new_type_qualifier(state);
 
       /* Layout qualifiers for ARB_fragment_coord_conventions. */
-      if (!$$.flags.i && (state->ARB_fragment_coord_conventions_enable ||
+      if (!$$->flags.i && (state->ARB_fragment_coord_conventions_enable ||
                           state->is_version(150, 0))) {
          if (match_layout_qualifier($1, "origin_upper_left", state) == 0) {
-            $$.flags.q.origin_upper_left = 1;
+            $$->flags.q.origin_upper_left = 1;
          } else if (match_layout_qualifier($1, "pixel_center_integer",
                                            state) == 0) {
-            $$.flags.q.pixel_center_integer = 1;
+            $$->flags.q.pixel_center_integer = 1;
          }
 
-         if ($$.flags.i && state->ARB_fragment_coord_conventions_warn) {
+         if ($$->flags.i && state->ARB_fragment_coord_conventions_warn) {
             _mesa_glsl_warning(& @1, state,
                                "GL_ARB_fragment_coord_conventions layout "
                                "identifier `%s' used", $1);
@@ -1241,37 +1251,37 @@ layout_qualifier_id:
       }
 
       /* Layout qualifiers for AMD/ARB_conservative_depth. */
-      if (!$$.flags.i &&
+      if (!$$->flags.i &&
           (state->AMD_conservative_depth_enable ||
            state->ARB_conservative_depth_enable ||
            state->EXT_conservative_depth_enable ||
            state->is_version(420, 0))) {
          if (match_layout_qualifier($1, "depth_any", state) == 0) {
-            $$.flags.q.depth_type = 1;
-            $$.depth_type = ast_depth_any;
+            $$->flags.q.depth_type = 1;
+            $$->depth_type = ast_depth_any;
          } else if (match_layout_qualifier($1, "depth_greater", state) == 0) {
-            $$.flags.q.depth_type = 1;
-            $$.depth_type = ast_depth_greater;
+            $$->flags.q.depth_type = 1;
+            $$->depth_type = ast_depth_greater;
          } else if (match_layout_qualifier($1, "depth_less", state) == 0) {
-            $$.flags.q.depth_type = 1;
-            $$.depth_type = ast_depth_less;
+            $$->flags.q.depth_type = 1;
+            $$->depth_type = ast_depth_less;
          } else if (match_layout_qualifier($1, "depth_unchanged",
                                            state) == 0) {
-            $$.flags.q.depth_type = 1;
-            $$.depth_type = ast_depth_unchanged;
+            $$->flags.q.depth_type = 1;
+            $$->depth_type = ast_depth_unchanged;
          }
 
-         if ($$.flags.i && state->AMD_conservative_depth_warn) {
+         if ($$->flags.i && state->AMD_conservative_depth_warn) {
             _mesa_glsl_warning(& @1, state,
                                "GL_AMD_conservative_depth "
                                "layout qualifier `%s' is used", $1);
          }
-         if ($$.flags.i && state->ARB_conservative_depth_warn) {
+         if ($$->flags.i && state->ARB_conservative_depth_warn) {
             _mesa_glsl_warning(& @1, state,
                                "GL_ARB_conservative_depth "
                                "layout qualifier `%s' is used", $1);
          }
-         if ($$.flags.i && state->EXT_conservative_depth_warn) {
+         if ($$->flags.i && state->EXT_conservative_depth_warn) {
             _mesa_glsl_warning(& @1, state,
                                "GL_EXT_conservative_depth "
                                "layout qualifier `%s' is used", $1);
@@ -1279,17 +1289,17 @@ layout_qualifier_id:
       }
 
       /* See also interface_block_layout_qualifier. */
-      if (!$$.flags.i &&
+      if (!$$->flags.i &&
           (state->has_uniform_buffer_objects() ||
            state->has_shader_storage_buffer_objects())) {
          if (match_layout_qualifier($1, "std140", state) == 0) {
-            $$.flags.q.std140 = 1;
+            $$->flags.q.std140 = 1;
          } else if (match_layout_qualifier($1, "shared", state) == 0) {
-            $$.flags.q.shared = 1;
+            $$->flags.q.shared = 1;
          } else if (match_layout_qualifier($1, "std430", state) == 0) {
-            $$.flags.q.std430 = 1;
+            $$->flags.q.std430 = 1;
          } else if (match_layout_qualifier($1, "column_major", state) == 0) {
-            $$.flags.q.column_major = 1;
+            $$->flags.q.column_major = 1;
          /* "row_major" is a reserved word in GLSL 1.30+. Its token is parsed
           * below in the interface_block_layout_qualifier rule.
           *
@@ -1301,7 +1311,7 @@ layout_qualifier_id:
           * are case-insensitive in desktop GLSL).
           */
          } else if (match_layout_qualifier($1, "row_major", state) == 0) {
-            $$.flags.q.row_major = 1;
+            $$->flags.q.row_major = 1;
          /* "packed" is a reserved word in GLSL, and its token is
           * parsed below in the interface_block_layout_qualifier rule.
           * However, we must take care of alternate capitalizations of
@@ -1309,10 +1319,10 @@ layout_qualifier_id:
           * in desktop GLSL.
           */
          } else if (match_layout_qualifier($1, "packed", state) == 0) {
-           $$.flags.q.packed = 1;
+           $$->flags.q.packed = 1;
          }
 
-         if ($$.flags.i &&
+         if ($$->flags.i &&
              (state->ARB_uniform_buffer_object_warn ||
               state->ARB_shader_storage_buffer_object_warn)) {
             _mesa_glsl_warning(& @1, state,
@@ -1323,7 +1333,7 @@ layout_qualifier_id:
       }
 
       /* Layout qualifiers for GLSL 1.50 geometry shaders. */
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          static const struct {
             const char *s;
             GLenum e;
@@ -1338,13 +1348,13 @@ layout_qualifier_id:
          };
          for (unsigned i = 0; i < ARRAY_SIZE(map); i++) {
             if (match_layout_qualifier($1, map[i].s, state) == 0) {
-               $$.flags.q.prim_type = 1;
-               $$.prim_type = map[i].e;
+               $$->flags.q.prim_type = 1;
+               $$->prim_type = map[i].e;
                break;
             }
          }
 
-         if ($$.flags.i && !state->has_geometry_shader() &&
+         if ($$->flags.i && !state->has_geometry_shader() &&
              !state->has_tessellation_shader() && !state->EXT_mesh_shader_enable) {
             _mesa_glsl_error(& @1, state, "#version 150 layout "
                              "qualifier `%s' used", $1);
@@ -1354,7 +1364,7 @@ layout_qualifier_id:
       /* Layout qualifiers for ARB_shader_image_load_store. */
       if (state->has_shader_image_load_store() ||
           state->EXT_shader_pixel_local_storage_enable) {
-         if (!$$.flags.i) {
+         if (!$$->flags.i) {
             static const struct {
                const char *name;
                enum pipe_format format;
@@ -1426,9 +1436,9 @@ layout_qualifier_id:
                if (state->EXT_shader_pixel_local_storage_enable &&
                    map[i].pixel_local_qualifiers &&
                    match_layout_qualifier($1, map[i].name, state) == 0) {
-                  $$.flags.q.explicit_image_format = 1;
-                  $$.image_format = map[i].format;
-                  $$.image_base_type = map[i].base_type;
+                  $$->flags.q.explicit_image_format = 1;
+                  $$->image_format = map[i].format;
+                  $$->image_base_type = map[i].base_type;
                   break;
                }
                if ((state->is_version(map[i].required_glsl,
@@ -1445,16 +1455,16 @@ layout_qualifier_id:
                   if (map[i].ext_qualifiers && !state->EXT_shader_image_load_store_enable) {
                      continue;
                   }
-                  $$.flags.q.explicit_image_format = 1;
-                  $$.image_format = map[i].format;
-                  $$.image_base_type = map[i].base_type;
+                  $$->flags.q.explicit_image_format = 1;
+                  $$->image_format = map[i].format;
+                  $$->image_base_type = map[i].base_type;
                   break;
                }
             }
          }
       }
 
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          if (match_layout_qualifier($1, "early_fragment_tests", state) == 0) {
             /* From section 4.4.1.3 of the GLSL 4.50 specification
              * (Fragment Shader Inputs):
@@ -1471,7 +1481,7 @@ layout_qualifier_id:
                                 "valid in fragment shaders");
             }
 
-            $$.flags.q.early_fragment_tests = 1;
+            $$->flags.q.early_fragment_tests = 1;
          }
 
          if (match_layout_qualifier($1, "inner_coverage", state) == 0) {
@@ -1482,7 +1492,7 @@ layout_qualifier_id:
             }
 
             if (state->INTEL_conservative_rasterization_enable) {
-               $$.flags.q.inner_coverage = 1;
+               $$->flags.q.inner_coverage = 1;
             } else {
                _mesa_glsl_error(& @1, state,
                                 "inner_coverage layout qualifier present, "
@@ -1500,7 +1510,7 @@ layout_qualifier_id:
 
             if (state->ARB_post_depth_coverage_enable ||
                 state->INTEL_conservative_rasterization_enable) {
-               $$.flags.q.post_depth_coverage = 1;
+               $$->flags.q.post_depth_coverage = 1;
             } else {
                _mesa_glsl_error(& @1, state,
                                 "post_depth_coverage layout qualifier present, "
@@ -1509,7 +1519,7 @@ layout_qualifier_id:
             }
          }
 
-         if ($$.flags.q.post_depth_coverage && $$.flags.q.inner_coverage) {
+         if ($$->flags.q.post_depth_coverage && $$->flags.q.inner_coverage) {
             _mesa_glsl_error(& @1, state,
                              "post_depth_coverage & inner_coverage layout qualifiers "
                              "are mutually exclusive");
@@ -1542,14 +1552,14 @@ layout_qualifier_id:
                           "GL_NV_fragment_shader_interlock extension is not "
                           "enabled.");
       } else {
-         $$.flags.q.pixel_interlock_ordered = pixel_interlock_ordered;
-         $$.flags.q.pixel_interlock_unordered = pixel_interlock_unordered;
-         $$.flags.q.sample_interlock_ordered = sample_interlock_ordered;
-         $$.flags.q.sample_interlock_unordered = sample_interlock_unordered;
+         $$->flags.q.pixel_interlock_ordered = pixel_interlock_ordered;
+         $$->flags.q.pixel_interlock_unordered = pixel_interlock_unordered;
+         $$->flags.q.sample_interlock_ordered = sample_interlock_ordered;
+         $$->flags.q.sample_interlock_unordered = sample_interlock_unordered;
       }
 
       /* Layout qualifiers for tessellation evaluation shaders. */
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          static const struct {
             const char *s;
             GLenum e;
@@ -1560,19 +1570,19 @@ layout_qualifier_id:
          };
          for (unsigned i = 0; i < ARRAY_SIZE(map); i++) {
             if (match_layout_qualifier($1, map[i].s, state) == 0) {
-               $$.flags.q.prim_type = 1;
-               $$.prim_type = map[i].e;
+               $$->flags.q.prim_type = 1;
+               $$->prim_type = map[i].e;
                break;
             }
          }
 
-         if ($$.flags.i && !state->has_tessellation_shader()) {
+         if ($$->flags.i && !state->has_tessellation_shader()) {
             _mesa_glsl_error(& @1, state,
                              "primitive mode qualifier `%s' requires "
                              "GLSL 4.00 or ARB_tessellation_shader", $1);
          }
       }
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          static const struct {
             const char *s;
             enum gl_tess_spacing e;
@@ -1583,47 +1593,47 @@ layout_qualifier_id:
          };
          for (unsigned i = 0; i < ARRAY_SIZE(map); i++) {
             if (match_layout_qualifier($1, map[i].s, state) == 0) {
-               $$.flags.q.vertex_spacing = 1;
-               $$.vertex_spacing = map[i].e;
+               $$->flags.q.vertex_spacing = 1;
+               $$->vertex_spacing = map[i].e;
                break;
             }
          }
 
-         if ($$.flags.i && !state->has_tessellation_shader()) {
+         if ($$->flags.i && !state->has_tessellation_shader()) {
             _mesa_glsl_error(& @1, state,
                              "vertex spacing qualifier `%s' requires "
                              "GLSL 4.00 or ARB_tessellation_shader", $1);
          }
       }
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          if (match_layout_qualifier($1, "cw", state) == 0) {
-            $$.flags.q.ordering = 1;
-            $$.ordering = GL_CW;
+            $$->flags.q.ordering = 1;
+            $$->ordering = GL_CW;
          } else if (match_layout_qualifier($1, "ccw", state) == 0) {
-            $$.flags.q.ordering = 1;
-            $$.ordering = GL_CCW;
+            $$->flags.q.ordering = 1;
+            $$->ordering = GL_CCW;
          }
 
-         if ($$.flags.i && !state->has_tessellation_shader()) {
+         if ($$->flags.i && !state->has_tessellation_shader()) {
             _mesa_glsl_error(& @1, state,
                              "ordering qualifier `%s' requires "
                              "GLSL 4.00 or ARB_tessellation_shader", $1);
          }
       }
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          if (match_layout_qualifier($1, "point_mode", state) == 0) {
-            $$.flags.q.point_mode = 1;
-            $$.point_mode = true;
+            $$->flags.q.point_mode = 1;
+            $$->point_mode = true;
          }
 
-         if ($$.flags.i && !state->has_tessellation_shader()) {
+         if ($$->flags.i && !state->has_tessellation_shader()) {
             _mesa_glsl_error(& @1, state,
                              "qualifier `point_mode' requires "
                              "GLSL 4.00 or ARB_tessellation_shader");
          }
       }
 
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          static const struct {
             const char *s;
             uint32_t mask;
@@ -1647,13 +1657,13 @@ layout_qualifier_id:
          };
          for (unsigned i = 0; i < ARRAY_SIZE(map); i++) {
             if (match_layout_qualifier($1, map[i].s, state) == 0) {
-               $$.flags.q.blend_support = 1;
+               $$->flags.q.blend_support = 1;
                state->fs_blend_support |= map[i].mask;
                break;
             }
          }
 
-         if ($$.flags.i &&
+         if ($$->flags.i &&
              !state->KHR_blend_equation_advanced_enable &&
              !state->is_version(0, 320)) {
             _mesa_glsl_error(& @1, state,
@@ -1661,7 +1671,7 @@ layout_qualifier_id:
                              "ESSL 3.20 or KHR_blend_equation_advanced");
          }
 
-         if ($$.flags.i && state->stage != MESA_SHADER_FRAGMENT) {
+         if ($$->flags.i && state->stage != MESA_SHADER_FRAGMENT) {
             _mesa_glsl_error(& @1, state,
                              "advanced blending layout qualifiers only "
                              "valid in fragment shaders");
@@ -1669,12 +1679,12 @@ layout_qualifier_id:
       }
 
       /* Layout qualifiers for ARB_compute_variable_group_size. */
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          if (match_layout_qualifier($1, "local_size_variable", state) == 0) {
-            $$.flags.q.local_size_variable = 1;
+            $$->flags.q.local_size_variable = 1;
          }
 
-         if ($$.flags.i && !state->ARB_compute_variable_group_size_enable) {
+         if ($$->flags.i && !state->ARB_compute_variable_group_size_enable) {
             _mesa_glsl_error(& @1, state,
                              "qualifier `local_size_variable` requires "
                              "ARB_compute_variable_group_size");
@@ -1682,43 +1692,43 @@ layout_qualifier_id:
       }
 
       /* Layout qualifiers for ARB_bindless_texture. */
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          if (match_layout_qualifier($1, "bindless_sampler", state) == 0)
-            $$.flags.q.bindless_sampler = 1;
+            $$->flags.q.bindless_sampler = 1;
          if (match_layout_qualifier($1, "bound_sampler", state) == 0)
-            $$.flags.q.bound_sampler = 1;
+            $$->flags.q.bound_sampler = 1;
 
          if (state->has_shader_image_load_store()) {
             if (match_layout_qualifier($1, "bindless_image", state) == 0)
-               $$.flags.q.bindless_image = 1;
+               $$->flags.q.bindless_image = 1;
             if (match_layout_qualifier($1, "bound_image", state) == 0)
-               $$.flags.q.bound_image = 1;
+               $$->flags.q.bound_image = 1;
          }
 
-         if ($$.flags.i && !state->has_bindless()) {
+         if ($$->flags.i && !state->has_bindless()) {
             _mesa_glsl_error(& @1, state,
                              "qualifier `%s` requires "
                              "ARB_bindless_texture", $1);
          }
       }
 
-      if (!$$.flags.i &&
+      if (!$$->flags.i &&
           state->EXT_shader_framebuffer_fetch_non_coherent_enable) {
          if (match_layout_qualifier($1, "noncoherent", state) == 0)
-            $$.flags.q.non_coherent = 1;
+            $$->flags.q.non_coherent = 1;
       }
 
       // Layout qualifiers for NV_compute_shader_derivatives.
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          if (match_layout_qualifier($1, "derivative_group_quadsNV", state) == 0) {
-            $$.flags.q.derivative_group = 1;
-            $$.derivative_group = DERIVATIVE_GROUP_QUADS;
+            $$->flags.q.derivative_group = 1;
+            $$->derivative_group = DERIVATIVE_GROUP_QUADS;
          } else if (match_layout_qualifier($1, "derivative_group_linearNV", state) == 0) {
-            $$.flags.q.derivative_group = 1;
-            $$.derivative_group = DERIVATIVE_GROUP_LINEAR;
+            $$->flags.q.derivative_group = 1;
+            $$->derivative_group = DERIVATIVE_GROUP_LINEAR;
          }
 
-         if ($$.flags.i) {
+         if ($$->flags.i) {
             if (!state->has_compute_shader()) {
                _mesa_glsl_error(& @1, state,
                                 "qualifier `%s' requires "
@@ -1740,18 +1750,18 @@ layout_qualifier_id:
       }
 
       /* Layout qualifier for NV_viewport_array2. */
-      if (!$$.flags.i && state->stage != MESA_SHADER_FRAGMENT) {
+      if (!$$->flags.i && state->stage != MESA_SHADER_FRAGMENT) {
          if (match_layout_qualifier($1, "viewport_relative", state) == 0) {
-            $$.flags.q.viewport_relative = 1;
+            $$->flags.q.viewport_relative = 1;
          }
 
-         if ($$.flags.i && !state->NV_viewport_array2_enable) {
+         if ($$->flags.i && !state->NV_viewport_array2_enable) {
             _mesa_glsl_error(& @1, state,
                              "qualifier `%s' requires "
                              "GL_NV_viewport_array2", $1);
          }
 
-         if ($$.flags.i && state->NV_viewport_array2_warn) {
+         if ($$->flags.i && state->NV_viewport_array2_warn) {
             _mesa_glsl_warning(& @1, state,
                                "GL_NV_viewport_array2 layout "
                                "identifier `%s' used", $1);
@@ -1767,7 +1777,7 @@ layout_qualifier_id:
          }
 
          if (state->EXT_YUV_target_enable) {
-            $$.flags.q.yuv = 1;
+            $$->flags.q.yuv = 1;
          } else {
             _mesa_glsl_error(& @1, state,
                               "yuv layout qualifier present, but the "
@@ -1776,7 +1786,7 @@ layout_qualifier_id:
          }
       }
 
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          _mesa_glsl_error(& @1, state, "unrecognized layout identifier "
                           "`%s'", $1);
          YYERROR;
@@ -1784,7 +1794,7 @@ layout_qualifier_id:
    }
    | any_identifier '=' constant_expression
    {
-      memset(& $$, 0, sizeof($$));
+      $$ = new_type_qualifier(state);
       linear_ctx *ctx = state->linalloc;
 
       if ($3->oper != ast_int_constant &&
@@ -1801,26 +1811,26 @@ layout_qualifier_id:
                              "align qualifier requires "
                              "GLSL 4.40 or ARB_enhanced_layouts");
          } else {
-            $$.flags.q.explicit_align = 1;
-            $$.align = $3;
+            $$->flags.q.explicit_align = 1;
+            $$->align = $3;
          }
       }
 
       if (match_layout_qualifier("location", $1, state) == 0) {
-         $$.flags.q.explicit_location = 1;
+         $$->flags.q.explicit_location = 1;
 
-         if ($$.flags.q.attribute == 1 &&
+         if ($$->flags.q.attribute == 1 &&
              state->ARB_explicit_attrib_location_warn) {
             _mesa_glsl_warning(& @1, state,
                                "GL_ARB_explicit_attrib_location layout "
                                "identifier `%s' used", $1);
          }
-         $$.location = $3;
+         $$->location = $3;
       }
 
       if (match_layout_qualifier("num_views", $1, state) == 0) {
-         $$.flags.q.explicit_numviews = 1;
-         $$.num_views = $3;
+         $$->flags.q.explicit_numviews = 1;
+         $$->num_views = $3;
       }
 
       if (match_layout_qualifier("component", $1, state) == 0) {
@@ -1829,8 +1839,8 @@ layout_qualifier_id:
                              "component qualifier requires "
                              "GLSL 4.40 or ARB_enhanced_layouts");
          } else {
-            $$.flags.q.explicit_component = 1;
-            $$.component = $3;
+            $$->flags.q.explicit_component = 1;
+            $$->component = $3;
          }
       }
 
@@ -1840,28 +1850,28 @@ layout_qualifier_id:
             YYERROR;
          }
 
-         $$.flags.q.explicit_index = 1;
-         $$.index = $3;
+         $$->flags.q.explicit_index = 1;
+         $$->index = $3;
       }
 
       if ((state->has_420pack_or_es31() ||
            state->has_atomic_counters() ||
            state->has_shader_storage_buffer_objects()) &&
           match_layout_qualifier("binding", $1, state) == 0) {
-         $$.flags.q.explicit_binding = 1;
-         $$.binding = $3;
+         $$->flags.q.explicit_binding = 1;
+         $$->binding = $3;
       }
 
       if ((state->has_atomic_counters() ||
            state->has_enhanced_layouts()) &&
           match_layout_qualifier("offset", $1, state) == 0) {
-         $$.flags.q.explicit_offset = 1;
-         $$.offset = $3;
+         $$->flags.q.explicit_offset = 1;
+         $$->offset = $3;
       }
 
       if (match_layout_qualifier("max_vertices", $1, state) == 0) {
-         $$.flags.q.max_vertices = 1;
-         $$.max_vertices = new(ctx) ast_layout_expression(@1, $3);
+         $$->flags.q.max_vertices = 1;
+         $$->max_vertices = new(ctx) ast_layout_expression(@1, $3);
          if (!state->has_geometry_shader() && !state->EXT_mesh_shader_enable) {
             _mesa_glsl_error(& @3, state,
                              "max_vertices qualifier specified");
@@ -1869,8 +1879,8 @@ layout_qualifier_id:
       }
 
       if (match_layout_qualifier("max_primitives", $1, state) == 0) {
-         $$.flags.q.max_primitives = 1;
-         $$.max_primitives = new(ctx) ast_layout_expression(@1, $3);
+         $$->flags.q.max_primitives = 1;
+         $$->max_primitives = new(ctx) ast_layout_expression(@1, $3);
          if (!state->EXT_mesh_shader_enable) {
             _mesa_glsl_error(& @3, state,
                              "max_primitives qualifier specified");
@@ -1880,28 +1890,28 @@ layout_qualifier_id:
       if (state->stage == MESA_SHADER_GEOMETRY) {
          if (match_layout_qualifier("stream", $1, state) == 0 &&
              state->check_explicit_attrib_stream_allowed(& @3)) {
-            $$.flags.q.stream = 1;
-            $$.flags.q.explicit_stream = 1;
-            $$.stream = $3;
+            $$->flags.q.stream = 1;
+            $$->flags.q.explicit_stream = 1;
+            $$->stream = $3;
          }
       }
 
       if (state->has_enhanced_layouts()) {
          if (match_layout_qualifier("xfb_buffer", $1, state) == 0) {
-            $$.flags.q.xfb_buffer = 1;
-            $$.flags.q.explicit_xfb_buffer = 1;
-            $$.xfb_buffer = $3;
+            $$->flags.q.xfb_buffer = 1;
+            $$->flags.q.explicit_xfb_buffer = 1;
+            $$->xfb_buffer = $3;
          }
 
          if (match_layout_qualifier("xfb_offset", $1, state) == 0) {
-            $$.flags.q.explicit_xfb_offset = 1;
-            $$.offset = $3;
+            $$->flags.q.explicit_xfb_offset = 1;
+            $$->offset = $3;
          }
 
          if (match_layout_qualifier("xfb_stride", $1, state) == 0) {
-            $$.flags.q.xfb_stride = 1;
-            $$.flags.q.explicit_xfb_stride = 1;
-            $$.xfb_stride = $3;
+            $$->flags.q.xfb_stride = 1;
+            $$->flags.q.explicit_xfb_stride = 1;
+            $$->xfb_stride = $3;
          }
       }
 
@@ -1920,16 +1930,16 @@ layout_qualifier_id:
                                 local_size_qualifiers[i]);
                YYERROR;
             } else {
-               $$.flags.q.local_size |= (1 << i);
-               $$.local_size[i] = new(ctx) ast_layout_expression(@1, $3);
+               $$->flags.q.local_size |= (1 << i);
+               $$->local_size[i] = new(ctx) ast_layout_expression(@1, $3);
             }
             break;
          }
       }
 
       if (match_layout_qualifier("invocations", $1, state) == 0) {
-         $$.flags.q.invocations = 1;
-         $$.invocations = new(ctx) ast_layout_expression(@1, $3);
+         $$->flags.q.invocations = 1;
+         $$->invocations = new(ctx) ast_layout_expression(@1, $3);
          if (!state->is_version(400, 320) &&
              !state->ARB_gpu_shader5_enable &&
              !state->OES_geometry_shader_enable &&
@@ -1942,8 +1952,8 @@ layout_qualifier_id:
 
       /* Layout qualifiers for tessellation control shaders. */
       if (match_layout_qualifier("vertices", $1, state) == 0) {
-         $$.flags.q.vertices = 1;
-         $$.vertices = new(ctx) ast_layout_expression(@1, $3);
+         $$->flags.q.vertices = 1;
+         $$->vertices = new(ctx) ast_layout_expression(@1, $3);
          if (!state->has_tessellation_shader()) {
             _mesa_glsl_error(& @1, state,
                              "vertices qualifier requires GLSL 4.00 or "
@@ -1954,7 +1964,7 @@ layout_qualifier_id:
       /* If the identifier didn't match any known layout identifiers,
        * emit an error.
        */
-      if (!$$.flags.i) {
+      if (!$$->flags.i) {
          _mesa_glsl_error(& @1, state, "unrecognized layout identifier "
                           "`%s'", $1);
          YYERROR;
@@ -1964,11 +1974,11 @@ layout_qualifier_id:
    {
       $$ = $1;
       /* Layout qualifiers for ARB_uniform_buffer_object. */
-      if ($$.flags.q.uniform && !state->has_uniform_buffer_objects()) {
+      if ($$->flags.q.uniform && !state->has_uniform_buffer_objects()) {
          _mesa_glsl_error(& @1, state,
                           "#version 140 / GL_ARB_uniform_buffer_object "
                           "layout qualifier `uniform' is used");
-      } else if ($$.flags.q.uniform && state->ARB_uniform_buffer_object_warn) {
+      } else if ($$->flags.q.uniform && state->ARB_uniform_buffer_object_warn) {
          _mesa_glsl_warning(& @1, state,
                             "#version 140 / GL_ARB_uniform_buffer_object "
                             "layout qualifier `uniform' is used");
@@ -1988,32 +1998,32 @@ layout_qualifier_id:
 interface_block_layout_qualifier:
    ROW_MAJOR
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.row_major = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.row_major = 1;
    }
    | PACKED_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.packed = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.packed = 1;
    }
    | SHARED
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.shared = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.shared = 1;
    }
    ;
 
 subroutine_qualifier:
    SUBROUTINE
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.subroutine = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.subroutine = 1;
    }
    | SUBROUTINE '(' subroutine_type_list ')'
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.subroutine = 1;
-      $$.subroutine_list = $3;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.subroutine = 1;
+      $$->subroutine_list = $3;
    }
    ;
 
@@ -2041,18 +2051,18 @@ subroutine_type_list:
 interpolation_qualifier:
    SMOOTH
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.smooth = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.smooth = 1;
    }
    | FLAT
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.flat = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.flat = 1;
    }
    | NOPERSPECTIVE
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.noperspective = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.noperspective = 1;
    }
    ;
 
@@ -2060,13 +2070,13 @@ type_qualifier:
    /* Single qualifiers */
    INVARIANT
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.invariant = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.invariant = 1;
    }
    | PRECISE
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.precise = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.precise = 1;
    }
    | auxiliary_storage_qualifier
    | storage_qualifier
@@ -2076,8 +2086,8 @@ type_qualifier:
    | subroutine_qualifier
    | precision_qualifier
    {
-      memset(&$$, 0, sizeof($$));
-      $$.precision = $1;
+      $$ = new_type_qualifier(state);
+      $$->precision = $1;
    }
 
    /* Multiple qualifiers:
@@ -2094,23 +2104,23 @@ type_qualifier:
     */
    | PRECISE type_qualifier
    {
-      if ($2.flags.q.precise)
+      if ($2->flags.q.precise)
          _mesa_glsl_error(&@1, state, "duplicate \"precise\" qualifier");
 
       $$ = $2;
-      $$.flags.q.precise = 1;
+      $$->flags.q.precise = 1;
    }
    | INVARIANT type_qualifier
    {
-      if ($2.flags.q.invariant)
+      if ($2->flags.q.invariant)
          _mesa_glsl_error(&@1, state, "duplicate \"invariant\" qualifier");
 
-      if (!state->has_420pack_or_es31() && $2.flags.q.precise)
+      if (!state->has_420pack_or_es31() && $2->flags.q.precise)
          _mesa_glsl_error(&@1, state,
                           "\"invariant\" must come after \"precise\"");
 
       $$ = $2;
-      $$.flags.q.invariant = 1;
+      $$->flags.q.invariant = 1;
 
       /* GLSL ES 3.00 spec, section 4.6.1 "The Invariant Qualifier":
        *
@@ -2122,7 +2132,7 @@ type_qualifier:
        *
        * On the desktop side, this text first appears in GLSL 4.20.
        */
-      if (state->is_version(420, 300) && $$.flags.q.in)
+      if (state->is_version(420, 300) && $$->flags.q.in)
          _mesa_glsl_error(&@1, state, "invariant qualifiers cannot be used with shader inputs");
    }
    | interpolation_qualifier type_qualifier
@@ -2137,17 +2147,17 @@ type_qualifier:
        * ...which means that e.g. smooth can't precede smooth, so there can be
        * only one after all, and the 1.40 text is a clarification, not a change.
        */
-      if ($2.has_interpolation())
+      if ($2->has_interpolation())
          _mesa_glsl_error(&@1, state, "duplicate interpolation qualifier");
 
       if (!state->has_420pack_or_es31() &&
-          ($2.flags.q.precise || $2.flags.q.invariant)) {
+          ($2->flags.q.precise || $2->flags.q.invariant)) {
          _mesa_glsl_error(&@1, state, "interpolation qualifiers must come "
                           "after \"precise\" or \"invariant\"");
       }
 
       $$ = $1;
-      $$.merge_qualifier(&@1, state, $2, false);
+      $$->merge_qualifier(&@1, state, *$2, false);
    }
    | layout_qualifier type_qualifier
    {
@@ -2161,28 +2171,28 @@ type_qualifier:
        * There is no clear spec guidance on this either.
        */
       $$ = $1;
-      $$.merge_qualifier(& @1, state, $2, false, $2.has_layout());
+      $$->merge_qualifier(& @1, state, *$2, false, $2->has_layout());
    }
    | subroutine_qualifier type_qualifier
    {
       $$ = $1;
-      $$.merge_qualifier(&@1, state, $2, false);
+      $$->merge_qualifier(&@1, state, *$2, false);
    }
    | auxiliary_storage_qualifier type_qualifier
    {
-      if ($2.has_auxiliary_storage()) {
+      if ($2->has_auxiliary_storage()) {
          _mesa_glsl_error(&@1, state,
                           "duplicate auxiliary storage qualifier (centroid or sample)");
       }
 
       if ((!state->has_420pack_or_es31() && !state->EXT_gpu_shader4_enable) &&
-          ($2.flags.q.precise || $2.flags.q.invariant ||
-           $2.has_interpolation() || $2.has_layout())) {
+          ($2->flags.q.precise || $2->flags.q.invariant ||
+           $2->has_interpolation() || $2->has_layout())) {
          _mesa_glsl_error(&@1, state, "auxiliary storage qualifiers must come "
                           "just before storage qualifiers");
       }
       $$ = $1;
-      $$.merge_qualifier(&@1, state, $2, false);
+      $$->merge_qualifier(&@1, state, *$2, false);
    }
    | storage_qualifier type_qualifier
    {
@@ -2192,89 +2202,89 @@ type_qualifier:
        *
        * GL_EXT_gpu_shader4 allows "varying out" in fragment shaders.
        */
-      if ($2.has_storage() &&
+      if ($2->has_storage() &&
           (!state->EXT_gpu_shader4_enable ||
            state->stage != MESA_SHADER_FRAGMENT ||
-           !$1.flags.q.varying || !$2.flags.q.out))
+           !$1->flags.q.varying || !$2->flags.q.out))
          _mesa_glsl_error(&@1, state, "duplicate storage qualifier");
 
       if (!state->has_420pack_or_es31() &&
-          ($2.flags.q.precise || $2.flags.q.invariant || $2.has_interpolation() ||
-           $2.has_layout() || $2.has_auxiliary_storage())) {
+          ($2->flags.q.precise || $2->flags.q.invariant || $2->has_interpolation() ||
+           $2->has_layout() || $2->has_auxiliary_storage())) {
          _mesa_glsl_error(&@1, state, "storage qualifiers must come after "
                           "precise, invariant, interpolation, layout and auxiliary "
                           "storage qualifiers");
       }
 
       $$ = $1;
-      $$.merge_qualifier(&@1, state, $2, false);
+      $$->merge_qualifier(&@1, state, *$2, false);
    }
    | precision_qualifier type_qualifier
    {
-      if ($2.precision != ast_precision_none)
+      if ($2->precision != ast_precision_none)
          _mesa_glsl_error(&@1, state, "duplicate precision qualifier");
 
       if (!(state->has_420pack_or_es31()) &&
-          $2.flags.i != 0)
+          $2->flags.i != 0)
          _mesa_glsl_error(&@1, state, "precision qualifiers must come last");
 
       $$ = $2;
-      $$.precision = $1;
+      $$->precision = $1;
    }
    | memory_qualifier type_qualifier
    {
       $$ = $1;
-      $$.merge_qualifier(&@1, state, $2, false);
+      $$->merge_qualifier(&@1, state, *$2, false);
    }
    ;
 
 auxiliary_storage_qualifier:
    CENTROID
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.centroid = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.centroid = 1;
    }
    | SAMPLE
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.sample = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.sample = 1;
    }
    | PATCH
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.patch = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.patch = 1;
    }
    | PERPRIMITIVE
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.per_primitive = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.per_primitive = 1;
    }
 
 storage_qualifier:
    CONST_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.constant = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.constant = 1;
    }
    | ATTRIBUTE
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.attribute = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.attribute = 1;
    }
    | VARYING
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.varying = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.varying = 1;
    }
    | IN_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.in = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.in = 1;
    }
    | OUT_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.out = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.out = 1;
 
       if (state->stage == MESA_SHADER_GEOMETRY &&
           state->has_explicit_attrib_stream()) {
@@ -2285,22 +2295,22 @@ storage_qualifier:
           *     identifier, it is associated with the specified stream;
           *     otherwise, it is associated with the current default stream."
           */
-          $$.flags.q.stream = 1;
-          $$.flags.q.explicit_stream = 0;
-          $$.stream = state->out_qualifier->stream;
+          $$->flags.q.stream = 1;
+          $$->flags.q.explicit_stream = 0;
+          $$->stream = state->out_qualifier->stream;
       }
 
       if (state->has_enhanced_layouts() && state->exts->ARB_transform_feedback3) {
-          $$.flags.q.xfb_buffer = 1;
-          $$.flags.q.explicit_xfb_buffer = 0;
-          $$.xfb_buffer = state->out_qualifier->xfb_buffer;
+          $$->flags.q.xfb_buffer = 1;
+          $$->flags.q.explicit_xfb_buffer = 0;
+          $$->xfb_buffer = state->out_qualifier->xfb_buffer;
       }
    }
    | INOUT_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.in = 1;
-      $$.flags.q.out = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.in = 1;
+      $$->flags.q.out = 1;
 
       if (!state->has_framebuffer_fetch() ||
           !state->is_version(130, 300) ||
@@ -2310,67 +2320,67 @@ storage_qualifier:
    }
    | UNIFORM
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.uniform = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.uniform = 1;
    }
    | BUFFER
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.buffer = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.buffer = 1;
    }
    | SHARED
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.shared_storage = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.shared_storage = 1;
    }
    | TASKPAYLOAD
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.task_payload = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.task_payload = 1;
    }
    | PIXEL_LOCAL
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_INOUT;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_INOUT;
    }
    | PIXEL_LOCAL_IN
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_IN;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_IN;
    }
    | PIXEL_LOCAL_OUT
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_OUT;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_OUT;
    }
    ;
 
 memory_qualifier:
    COHERENT
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.coherent = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.coherent = 1;
    }
    | VOLATILE
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q._volatile = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q._volatile = 1;
    }
    | RESTRICT
    {
-      STATIC_ASSERT(sizeof($$.flags.q) <= sizeof($$.flags.i));
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.restrict_flag = 1;
+      STATIC_ASSERT(sizeof($$->flags.q) <= sizeof($$->flags.i));
+      $$ = new_type_qualifier(state);
+      $$->flags.q.restrict_flag = 1;
    }
    | READONLY
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.read_only = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.read_only = 1;
    }
    | WRITEONLY
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.write_only = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.write_only = 1;
    }
    ;
 
@@ -2957,12 +2967,12 @@ interface_block:
    {
       ast_interface_block *block = (ast_interface_block *) $2;
 
-      if (!$1.merge_qualifier(& @1, state, block->layout, false,
+      if (!$1->merge_qualifier(& @1, state, block->layout, false,
                               block->layout.has_layout())) {
          YYERROR;
       }
 
-      block->layout = $1;
+      block->layout = *$1;
 
       $$ = block;
    }
@@ -2975,10 +2985,10 @@ interface_block:
                              "memory qualifiers can only be used in the "
                              "declaration of shader storage blocks");
       }
-      if (!$1.merge_qualifier(& @1, state, block->layout, false)) {
+      if (!$1->merge_qualifier(& @1, state, block->layout, false)) {
          YYERROR;
       }
-      block->layout = $1;
+      block->layout = *$1;
       $$ = block;
    }
    ;
@@ -2988,15 +2998,15 @@ basic_interface_block:
    {
       ast_interface_block *const block = $6;
 
-      if ($1.flags.q.uniform) {
+      if ($1->flags.q.uniform) {
          block->default_layout = *state->default_uniform_qualifier;
-      } else if ($1.flags.q.buffer) {
+      } else if ($1->flags.q.buffer) {
          block->default_layout = *state->default_shader_storage_qualifier;
       }
       block->block_name = $2;
       block->declarations.push_degenerate_list_at_head(& $4->link);
 
-      _mesa_ast_process_interface_block(& @1, state, block, $1);
+      _mesa_ast_process_interface_block(& @1, state, block, *$1);
 
       $$ = block;
    }
@@ -3005,50 +3015,50 @@ basic_interface_block:
 interface_qualifier:
    IN_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.in = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.in = 1;
    }
    | OUT_TOK
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.out = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.out = 1;
    }
    | UNIFORM
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.uniform = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.uniform = 1;
    }
    | BUFFER
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.buffer = 1;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.buffer = 1;
    }
    | PIXEL_LOCAL
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_INOUT;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_INOUT;
    }
    | PIXEL_LOCAL_IN
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_IN;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_IN;
    }
    | PIXEL_LOCAL_OUT
    {
-      memset(& $$, 0, sizeof($$));
-      $$.flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_OUT;
+      $$ = new_type_qualifier(state);
+      $$->flags.q.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_OUT;
    }
    | auxiliary_storage_qualifier interface_qualifier
    {
-      if (!$1.flags.q.patch && !$1.flags.q.per_primitive) {
+      if (!$1->flags.q.patch && !$1->flags.q.per_primitive) {
          _mesa_glsl_error(&@1, state, "invalid interface qualifier");
       }
-      if ($2.has_auxiliary_storage()) {
+      if ($2->has_auxiliary_storage()) {
          _mesa_glsl_error(&@1, state, "duplicate auxiliary storage qualifier");
       }
       $$ = $2;
-      $$.flags.q.patch = $1.flags.q.patch;
-      $$.flags.q.per_primitive = $1.flags.q.per_primitive;
+      $$->flags.q.patch = $1->flags.q.patch;
+      $$->flags.q.per_primitive = $1->flags.q.per_primitive;
    }
    ;
 
@@ -3110,7 +3120,7 @@ layout_uniform_defaults:
    layout_qualifier layout_uniform_defaults
    {
       $$ = $1;
-      if (!$$.merge_qualifier(& @1, state, $2, false, true)) {
+      if (!$$->merge_qualifier(& @1, state, *$2, false, true)) {
          YYERROR;
       }
    }
@@ -3121,7 +3131,7 @@ layout_buffer_defaults:
    layout_qualifier layout_buffer_defaults
    {
       $$ = $1;
-      if (!$$.merge_qualifier(& @1, state, $2, false, true)) {
+      if (!$$->merge_qualifier(& @1, state, *$2, false, true)) {
          YYERROR;
       }
    }
@@ -3132,16 +3142,16 @@ layout_in_defaults:
    layout_qualifier layout_in_defaults
    {
       $$ = $1;
-      if (!$$.merge_qualifier(& @1, state, $2, false, true)) {
+      if (!$$->merge_qualifier(& @1, state, *$2, false, true)) {
          YYERROR;
       }
-      if (!$$.validate_in_qualifier(& @1, state)) {
+      if (!$$->validate_in_qualifier(& @1, state)) {
          YYERROR;
       }
    }
    | layout_qualifier IN_TOK ';'
    {
-      if (!$1.validate_in_qualifier(& @1, state)) {
+      if (!$1->validate_in_qualifier(& @1, state)) {
          YYERROR;
       }
    }
@@ -3151,16 +3161,16 @@ layout_out_defaults:
    layout_qualifier layout_out_defaults
    {
       $$ = $1;
-      if (!$$.merge_qualifier(& @1, state, $2, false, true)) {
+      if (!$$->merge_qualifier(& @1, state, *$2, false, true)) {
          YYERROR;
       }
-      if (!$$.validate_out_qualifier(& @1, state)) {
+      if (!$$->validate_out_qualifier(& @1, state)) {
          YYERROR;
       }
    }
    | layout_qualifier OUT_TOK ';'
    {
-      if (!$1.validate_out_qualifier(& @1, state)) {
+      if (!$1->validate_out_qualifier(& @1, state)) {
          YYERROR;
       }
    }
@@ -3171,7 +3181,7 @@ layout_defaults:
    {
       $$ = NULL;
       if (!state->default_uniform_qualifier->
-             merge_qualifier(& @1, state, $1, false)) {
+             merge_qualifier(& @1, state, *$1, false)) {
          YYERROR;
       }
       if (!state->default_uniform_qualifier->
@@ -3183,7 +3193,7 @@ layout_defaults:
    {
       $$ = NULL;
       if (!state->default_shader_storage_qualifier->
-             merge_qualifier(& @1, state, $1, false)) {
+             merge_qualifier(& @1, state, *$1, false)) {
          YYERROR;
       }
       if (!state->default_shader_storage_qualifier->
@@ -3204,7 +3214,7 @@ layout_defaults:
    | layout_in_defaults
    {
       $$ = NULL;
-      if (!$1.merge_into_in_qualifier(& @1, state, $$)) {
+      if (!$1->merge_into_in_qualifier(& @1, state, $$)) {
          YYERROR;
       }
       if (!state->in_qualifier->push_to_global(& @1, state)) {
@@ -3214,7 +3224,7 @@ layout_defaults:
    | layout_out_defaults
    {
       $$ = NULL;
-      if (!$1.merge_into_out_qualifier(& @1, state, $$)) {
+      if (!$1->merge_into_out_qualifier(& @1, state, $$)) {
          YYERROR;
       }
       if (!state->out_qualifier->push_to_global(& @1, state)) {
