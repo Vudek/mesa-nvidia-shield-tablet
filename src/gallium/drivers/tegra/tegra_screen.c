@@ -464,6 +464,61 @@ tegra_screen_resource_get_handle(struct pipe_screen *pscreen,
                                            resource->gpu, handle, usage);
 }
 
+/*
+ * Answer questions about the layout without importing the resource into the
+ * Tegra DRM device like tegra_screen_resource_get_handle() does. That's slower,
+ * and the kernel stops caching a buffer in the GPU's L2 when it's imported.
+ */
+static bool
+tegra_screen_resource_get_param(struct pipe_screen *pscreen,
+                                struct pipe_context *pcontext,
+                                struct pipe_resource *presource,
+                                unsigned plane,
+                                unsigned layer,
+                                unsigned level,
+                                enum pipe_resource_param param,
+                                unsigned handle_usage,
+                                uint64_t *value)
+{
+   struct tegra_resource *resource = to_tegra_resource(presource);
+   struct tegra_context *context = to_tegra_context(pcontext);
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+   struct winsys_handle handle;
+
+   if (presource->target == PIPE_BUFFER || presource->next || plane || layer ||
+       level)
+      return false;
+
+   if (param != PIPE_RESOURCE_PARAM_STRIDE &&
+       param != PIPE_RESOURCE_PARAM_OFFSET &&
+       param != PIPE_RESOURCE_PARAM_MODIFIER)
+      return false;
+
+   memset(&handle, 0, sizeof(handle));
+   handle.type = WINSYS_HANDLE_TYPE_KMS;
+   handle.modifier = DRM_FORMAT_MOD_INVALID;
+
+   if (resource->handle) {
+      handle.stride = resource->stride;
+      handle.offset = resource->offset;
+      handle.modifier = resource->modifier;
+   } else if (!screen->gpu->resource_get_handle(screen->gpu,
+                                                context ? context->gpu : NULL,
+                                                resource->gpu, &handle,
+                                                handle_usage)) {
+      return false;
+   }
+
+   if (param == PIPE_RESOURCE_PARAM_STRIDE)
+      *value = handle.stride;
+   else if (param == PIPE_RESOURCE_PARAM_OFFSET)
+      *value = handle.offset;
+   else
+      *value = handle.modifier;
+
+   return true;
+}
+
 static void
 tegra_screen_resource_destroy(struct pipe_screen *pscreen,
                               struct pipe_resource *presource)
@@ -734,6 +789,7 @@ tegra_screen_create(int fd)
    screen->base.resource_from_handle = tegra_screen_resource_from_handle;
    screen->base.resource_from_user_memory = tegra_screen_resource_from_user_memory;
    screen->base.resource_get_handle = tegra_screen_resource_get_handle;
+   screen->base.resource_get_param = tegra_screen_resource_get_param;
    screen->base.resource_destroy = tegra_screen_resource_destroy;
 
    screen->base.flush_frontbuffer = tegra_screen_flush_frontbuffer;
