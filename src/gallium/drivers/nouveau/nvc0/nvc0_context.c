@@ -419,6 +419,8 @@ nvc0_context_unreference_resources(struct nvc0_context *nvc0)
    for (i = 0; i < nvc0->num_vtxbufs; ++i)
       pipe_vertex_buffer_unreference(&nvc0->vtxbuf[i]);
 
+   pipe_sampler_view_reference(&nvc0->fbtexture, NULL);
+
    for (s = 0; s < 6; ++s) {
       for (i = 0; i < nvc0->num_textures[s]; ++i)
          pipe_sampler_view_reference(&nvc0->textures[s][i], NULL);

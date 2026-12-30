@@ -783,8 +783,10 @@ nvc0_validate_fbread(struct nvc0_context *nvc0)
       return;
    }
 
+   /* Nothing else has a reference to this. Dropping it the usual way would
+    * take state_lock, which the caller holds. */
    if (old_view)
-      pipe_sampler_view_reference(&nvc0->fbtexture, NULL);
+      nvc0_sampler_view_destroy_locked(nvc0, old_view);
    nvc0->fbtexture = new_view;
 
    if (new_view) {
