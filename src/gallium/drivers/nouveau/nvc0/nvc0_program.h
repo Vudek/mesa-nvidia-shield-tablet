@@ -3,6 +3,7 @@
 #define __NVC0_PROGRAM_H__
 
 #include "pipe/p_state.h"
+#include "util/u_queue.h"
 
 #define NVC0_CAP_MAX_PROGRAM_TEMPS 128
 struct nir_shader;
@@ -71,7 +72,19 @@ struct nvc0_program {
    struct nvc0_transform_feedback_state *tfb;
 
    struct nouveau_heap *mem;
+
+   /* Signalled when the program is compiled. Bound programs always are, so only
+    * code that gets one from somewhere else has to wait. Must be last, see
+    * nvc0_program_destroy(). */
+   struct util_queue_fence ready;
 };
+
+static inline void
+nvc0_program_wait(struct nvc0_program *prog)
+{
+   if (prog)
+      util_queue_fence_wait(&prog->ready);
+}
 
 void
 nvc0_program_sp_start_id(struct nvc0_context *, int, struct nvc0_program *);
