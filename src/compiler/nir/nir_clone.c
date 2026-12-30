@@ -33,6 +33,11 @@
  *        Clone body of foo (ie. parent class, embedded struct, etc)
  */
 
+struct remap_def {
+   const nir_def *def;
+   nir_def *ndef;
+};
+
 typedef struct {
    /* True if we are cloning an entire shader. */
    bool global_clone;
@@ -46,6 +51,13 @@ typedef struct {
 
    /* maps orig ptr -> cloned ptr: */
    struct hash_table *remap_table;
+
+   /* The same for the defs of the function that is being cloned, by their
+    * index. This is much faster than the hash table. Those that aren't in here
+    * are in remap_table.
+    */
+   struct remap_def *remap_defs;
+   unsigned num_remap_defs;
 
    /* List of phi sources. */
    struct list_head phi_srcs;
@@ -67,6 +79,9 @@ init_clone_state(clone_state *state, struct hash_table *remap_table,
    } else {
       state->remap_table = _mesa_pointer_hash_table_create(NULL);
    }
+
+   state->remap_defs = NULL;
+   state->num_remap_defs = 0;
 
    list_inithead(&state->phi_srcs);
 }
@@ -112,6 +127,28 @@ static void *
 remap_local(clone_state *state, const void *ptr)
 {
    return _lookup_ptr(state, ptr, false);
+}
+
+static void
+add_remap_def(clone_state *state, nir_def *ndef, const nir_def *def)
+{
+   if (def->index < state->num_remap_defs &&
+       !state->remap_defs[def->index].def) {
+      state->remap_defs[def->index].def = def;
+      state->remap_defs[def->index].ndef = ndef;
+   } else if (likely(state->remap_table)) {
+      add_remap(state, ndef, def);
+   }
+}
+
+static nir_def *
+remap_def(clone_state *state, const nir_def *def)
+{
+   if (def && def->index < state->num_remap_defs &&
+       state->remap_defs[def->index].def == def)
+      return state->remap_defs[def->index].ndef;
+
+   return remap_local(state, def);
 }
 
 static void *
@@ -212,7 +249,7 @@ static void
 __clone_src(clone_state *state, void *ninstr_or_if,
             nir_src *nsrc, const nir_src *src)
 {
-   nsrc->ssa = remap_local(state, src->ssa);
+   nsrc->ssa = remap_def(state, src->ssa);
 }
 
 static void
@@ -220,8 +257,7 @@ __clone_def(clone_state *state, nir_instr *ninstr,
             nir_def *ndef, const nir_def *def)
 {
    nir_def_init(ninstr, ndef, def->num_components, def->bit_size);
-   if (likely(state->remap_table))
-      add_remap(state, ndef, def);
+   add_remap_def(state, ndef, def);
 }
 
 /* Returns a copy of the argument string that is owned by the new shader.
@@ -374,8 +410,7 @@ clone_load_const(clone_state *state, const nir_load_const_instr *lc)
 
    memcpy(&nlc->value, &lc->value, sizeof(*nlc->value) * lc->def.num_components);
 
-   if (likely(state->remap_table))
-      add_remap(state, &nlc->def, &lc->def);
+   add_remap_def(state, &nlc->def, &lc->def);
 
    return nlc;
 }
@@ -388,8 +423,7 @@ clone_ssa_undef(clone_state *state, const nir_undef_instr *sa)
                              sa->def.bit_size);
    clone_debug_info(state, &nsa->instr, &sa->instr);
 
-   if (likely(state->remap_table))
-      add_remap(state, &nsa->def, &sa->def);
+   add_remap_def(state, &nsa->def, &sa->def);
 
    return nsa;
 }
@@ -669,7 +703,7 @@ fixup_phi_srcs(clone_state *state)
       /* Remove from this list */
       list_del(&src->src.use_link);
 
-      src->src.ssa = remap_local(state, src->src.ssa);
+      src->src.ssa = remap_def(state, src->src.ssa);
       list_addtail(&src->src.use_link, &src->src.ssa->uses);
    }
    assert(list_is_empty(&state->phi_srcs));
@@ -708,7 +742,8 @@ nir_cf_list_clone(nir_cf_list *dst, nir_cf_list *src, nir_cf_node *parent,
 }
 
 static nir_function_impl *
-clone_function_impl(clone_state *state, const nir_function_impl *fi)
+clone_function_impl(clone_state *state, const nir_function_impl *fi,
+                    bool own_remap_table)
 {
    nir_function_impl *nfi = nir_function_impl_create_bare(state->ns);
 
@@ -720,9 +755,19 @@ clone_function_impl(clone_state *state, const nir_function_impl *fi)
 
    assert(list_is_empty(&state->phi_srcs));
 
+   /* If the hash table comes from the caller, all defs have to be in there. */
+   if (own_remap_table) {
+      state->remap_defs = calloc(fi->ssa_alloc, sizeof(*state->remap_defs));
+      state->num_remap_defs = state->remap_defs ? fi->ssa_alloc : 0;
+   }
+
    clone_cf_list(state, &nfi->body, &fi->body);
 
    fixup_phi_srcs(state);
+
+   free(state->remap_defs);
+   state->remap_defs = NULL;
+   state->num_remap_defs = 0;
 
    /* All metadata is invalidated in the cloning process */
    nfi->valid_metadata = 0;
@@ -740,7 +785,7 @@ nir_function_impl_clone_remap_globals(nir_shader *shader,
 
    state.ns = shader;
 
-   nir_function_impl *nfi = clone_function_impl(&state, fi);
+   nir_function_impl *nfi = clone_function_impl(&state, fi, !remap_table);
 
    if (!remap_table)
       free_clone_state(&state);
@@ -852,7 +897,7 @@ nir_shader_clone(void *mem_ctx, const nir_shader *s)
     */
    nir_foreach_function_with_impl(fxn, impl, s) {
       nir_function *nfxn = remap_global(&state, fxn);
-      nir_function_set_impl(nfxn, clone_function_impl(&state, impl));
+      nir_function_set_impl(nfxn, clone_function_impl(&state, impl, true));
    }
 
    ns->info = s->info;
