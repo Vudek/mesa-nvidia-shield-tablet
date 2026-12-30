@@ -9,6 +9,8 @@ files_libnouveau_codegen = files(
   'nv50_ir_driver.h',
   'nv50_ir_emit_nv50.cpp',
   'nv50_ir_from_nir.cpp',
+  'nv50_ir_nir_schedule.cpp',
+  'nv50_ir_nir_schedule.h',
   'nv50_ir_graph.cpp',
   'nv50_ir_graph.h',
   'nv50_ir.h',

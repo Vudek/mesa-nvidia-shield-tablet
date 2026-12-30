@@ -24,13 +24,13 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
-#include "compiler/nir/nir_schedule.h"
 
 #include "util/u_debug.h"
 #include "util/u_prim.h"
 
 #include "nv50_ir.h"
 #include "nv50_ir_lowering_helper.h"
+#include "nv50_ir_nir_schedule.h"
 #include "nv50_ir_target.h"
 #include "nv50_ir_util.h"
 #include "tgsi/tgsi_from_mesa.h"
@@ -3569,12 +3569,7 @@ Converter::run()
     * registers for that.
     */
    if (info->target == 0xea && nir->info.stage == MESA_SHADER_FRAGMENT) {
-      const nir_schedule_options sched_opts = {
-         /* live scalar channels */
-         .threshold = 32,
-      };
-
-      NIR_PASS(_, nir, nir_schedule, &sched_opts);
+      NIR_PASS(_, nir, nv50_ir_nir_schedule);
       /* The scheduler moves output stores, but RA doesn't keep the exported
        * registers live.
        */
