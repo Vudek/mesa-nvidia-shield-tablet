@@ -569,6 +569,26 @@ tegra_screen_get_disk_shader_cache(struct pipe_screen *pscreen)
    return screen->gpu->get_disk_shader_cache(screen->gpu);
 }
 
+static void
+tegra_screen_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
+                                             unsigned max_threads)
+{
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+
+   screen->gpu->set_max_shader_compiler_threads(screen->gpu, max_threads);
+}
+
+static bool
+tegra_screen_is_parallel_shader_compilation_finished(struct pipe_screen *pscreen,
+                                                     void *shader,
+                                                     mesa_shader_stage stage)
+{
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+
+   return screen->gpu->is_parallel_shader_compilation_finished(screen->gpu,
+                                                               shader, stage);
+}
+
 static struct pipe_resource *
 tegra_screen_resource_create_with_modifiers(struct pipe_screen *pscreen,
                                             const struct pipe_resource *template,
@@ -727,6 +747,12 @@ tegra_screen_create(int fd)
    screen->base.query_memory_info = tegra_screen_query_memory_info;
 
    screen->base.get_disk_shader_cache = tegra_screen_get_disk_shader_cache;
+   if (screen->gpu->set_max_shader_compiler_threads)
+      screen->base.set_max_shader_compiler_threads =
+         tegra_screen_set_max_shader_compiler_threads;
+   if (screen->gpu->is_parallel_shader_compilation_finished)
+      screen->base.is_parallel_shader_compilation_finished =
+         tegra_screen_is_parallel_shader_compilation_finished;
 
    screen->base.resource_create_with_modifiers = tegra_screen_resource_create_with_modifiers;
    screen->base.query_dmabuf_modifiers = tegra_screen_query_dmabuf_modifiers;

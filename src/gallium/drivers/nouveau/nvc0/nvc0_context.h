@@ -405,6 +405,7 @@ extern struct draw_stage *nvc0_draw_render_stage(struct nvc0_context *);
 bool nvc0_program_translate(struct nvc0_program *, uint16_t chipset,
                             struct disk_cache *,
                             struct util_debug_callback *);
+void nvc0_program_compile(struct nvc0_context *, struct nvc0_program *);
 bool nvc0_program_upload(struct nvc0_context *, struct nvc0_program *);
 void nvc0_program_destroy(struct nvc0_context *, struct nvc0_program *);
 void nvc0_program_library_upload(struct nvc0_context *);

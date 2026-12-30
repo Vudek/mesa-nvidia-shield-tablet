@@ -664,10 +664,7 @@ nvc0_sp_state_create(struct pipe_context *pipe,
    if (cso->stream_output.num_outputs)
       prog->stream_output = cso->stream_output;
 
-   prog->translated = nvc0_program_translate(
-      prog, nvc0_context(pipe)->screen->base.device->chipset,
-      nvc0_context(pipe)->screen->base.disk_shader_cache,
-      &nouveau_context(pipe)->debug);
+   nvc0_program_compile(nvc0_context(pipe), prog);
 
    return (void *)prog;
 }
@@ -678,6 +675,7 @@ nvc0_sp_state_delete(struct pipe_context *pipe, void *hwcso)
    struct nvc0_context *nvc0 = nvc0_context(pipe);
    struct nvc0_program *prog = (struct nvc0_program *)hwcso;
 
+   util_queue_drop_job(&nvc0->screen->shader_queue, &prog->ready);
    nvc0_batch_flush(nvc0);
 
    simple_mtx_lock(&nvc0->screen->state_lock);
@@ -685,6 +683,7 @@ nvc0_sp_state_delete(struct pipe_context *pipe, void *hwcso)
    simple_mtx_unlock(&nvc0->screen->state_lock);
 
    ralloc_free(prog->nir);
+   util_queue_fence_destroy(&prog->ready);
    FREE(prog);
 }
 
@@ -700,6 +699,7 @@ nvc0_vp_state_bind(struct pipe_context *pipe, void *hwcso)
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+    nvc0_program_wait(hwcso);
     nvc0->vertprog = hwcso;
     nvc0->dirty_3d |= NVC0_NEW_3D_VERTPROG;
 }
@@ -716,6 +716,7 @@ nvc0_fp_state_bind(struct pipe_context *pipe, void *hwcso)
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+    nvc0_program_wait(hwcso);
     nvc0->fragprog = hwcso;
     nvc0->dirty_3d |= NVC0_NEW_3D_FRAGPROG;
 }
@@ -732,6 +733,7 @@ nvc0_gp_state_bind(struct pipe_context *pipe, void *hwcso)
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+    nvc0_program_wait(hwcso);
     nvc0->gmtyprog = hwcso;
     nvc0->dirty_3d |= NVC0_NEW_3D_GMTYPROG;
 }
@@ -748,6 +750,7 @@ nvc0_tcp_state_bind(struct pipe_context *pipe, void *hwcso)
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+    nvc0_program_wait(hwcso);
     nvc0->tctlprog = hwcso;
     nvc0->dirty_3d |= NVC0_NEW_3D_TCTLPROG;
 }
@@ -764,6 +767,7 @@ nvc0_tep_state_bind(struct pipe_context *pipe, void *hwcso)
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+    nvc0_program_wait(hwcso);
     nvc0->tevlprog = hwcso;
     nvc0->dirty_3d |= NVC0_NEW_3D_TEVLPROG;
 }
@@ -796,10 +800,7 @@ nvc0_cp_state_create(struct pipe_context *pipe,
       return NULL;
    }
 
-   prog->translated = nvc0_program_translate(
-      prog, nvc0_context(pipe)->screen->base.device->chipset,
-      nvc0_context(pipe)->screen->base.disk_shader_cache,
-      &nouveau_context(pipe)->debug);
+   nvc0_program_compile(nvc0_context(pipe), prog);
 
    return (void *)prog;
 }
@@ -809,6 +810,7 @@ nvc0_cp_state_bind(struct pipe_context *pipe, void *hwcso)
 {
     struct nvc0_context *nvc0 = nvc0_context(pipe);
 
+    nvc0_program_wait(hwcso);
     nvc0->compprog = hwcso;
     nvc0->dirty_cp |= NVC0_NEW_CP_PROGRAM;
 }
@@ -822,6 +824,8 @@ nvc0_get_compute_state_info(struct pipe_context *pipe, void *hwcso,
    uint16_t obj_class = nvc0->screen->compute->oclass;
    uint32_t chipset = nvc0->screen->base.device->chipset;
    uint32_t smregs;
+
+   nvc0_program_wait(prog);
 
    // fermi and a handful of tegra devices have less gprs per SM
    if (obj_class < NVE4_COMPUTE_CLASS || chipset == 0xea || chipset == 0x12b || chipset == 0x13b)

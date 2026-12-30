@@ -2470,6 +2470,7 @@ nvc0_hw_sm_get_program(struct nvc0_screen *screen)
    if (!prog)
       return NULL;
 
+   util_queue_fence_init(&prog->ready);
    prog->type = MESA_SHADER_COMPUTE;
    prog->translated = true;
 

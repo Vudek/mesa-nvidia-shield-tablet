@@ -2,6 +2,7 @@
 #define __NVC0_SCREEN_H__
 
 #include "drm-uapi/nouveau_drm.h"
+#include "util/u_queue.h"
 
 #include "nouveau_screen.h"
 #include "nouveau_mm.h"
@@ -86,6 +87,8 @@ struct nvc0_screen {
    simple_mtx_t state_lock;
 
    simple_mtx_t staging_lock;
+
+   struct util_queue shader_queue; /* for nvc0_program_compile() */
    uint64_t staging_cache_bytes;
    uint64_t staging_cache_limit;
 

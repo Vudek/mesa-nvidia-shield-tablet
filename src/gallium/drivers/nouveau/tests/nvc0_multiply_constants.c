@@ -53,6 +53,7 @@ compile(struct pipe_context *pipe, int factor, bool add)
    void *state = pipe->create_compute_state(pipe, &cs);
    CHECK(state);
    struct nvc0_program *prog = state;
+   nvc0_program_wait(prog);
    CHECK(prog->translated);
    CHECK(prog->code_size);
    pipe->delete_compute_state(pipe, state);

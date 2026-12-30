@@ -53,9 +53,12 @@ nvc0_program_validate(struct nvc0_context *nvc0, struct nvc0_program *prog)
       return true;
 
    if (!prog->translated) {
+      if (prog->failed)
+         return false;
       prog->translated = nvc0_program_translate(
          prog, nvc0->screen->base.device->chipset,
          nvc0->screen->base.disk_shader_cache, &nvc0->base.debug);
+      prog->failed = !prog->translated;
       if (!prog->translated)
          return false;
    }
@@ -211,6 +214,7 @@ nvc0_tctlprog_validate(struct nvc0_context *nvc0)
       PUSH_DATA (push, tp->num_gprs);
    } else {
       tp = nvc0->tcp_empty;
+      nvc0_program_wait(tp);
       /* not a whole lot we can do to handle this failure */
       if (!nvc0_program_validate(nvc0, tp))
          assert(!"unable to validate empty tcp");

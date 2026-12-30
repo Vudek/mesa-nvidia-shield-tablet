@@ -25,6 +25,7 @@
 #include <nvif/class.h>
 #include "util/format/u_format.h"
 #include "util/format/u_format_s3tc.h"
+#include "util/u_cpu_detect.h"
 #include "util/u_screen.h"
 #include "pipe/p_screen.h"
 
@@ -481,9 +482,12 @@ nvc0_screen_destroy(struct pipe_screen *pscreen)
 
    if (screen->blitter)
       nvc0_blitter_destroy(screen);
+   if (util_queue_is_initialized(&screen->shader_queue))
+      util_queue_destroy(&screen->shader_queue);
    if (screen->pm.prog) {
       screen->pm.prog->code = NULL; /* hardcoded, don't FREE */
       nvc0_program_destroy(NULL, screen->pm.prog);
+      util_queue_fence_destroy(&screen->pm.prog->ready);
       FREE(screen->pm.prog);
    }
 
@@ -805,6 +809,40 @@ nvc0_screen_bind_cb_3d(struct nvc0_screen *screen, struct nouveau_pushbuf *push,
    IMMED_NVC0(push, NVC0_3D(CB_BIND(stage)), (index << 4) | (size >= 0));
 }
 
+static void
+nvc0_screen_set_max_shader_threads(struct pipe_screen *pscreen, unsigned max)
+{
+   struct nvc0_screen *screen = nvc0_screen(pscreen);
+
+   if (util_queue_is_initialized(&screen->shader_queue))
+      util_queue_adjust_num_threads(&screen->shader_queue, max);
+}
+
+static bool
+nvc0_screen_is_shader_finished(struct pipe_screen *pscreen, void *hwcso,
+                               mesa_shader_stage stage)
+{
+   struct nvc0_program *prog = hwcso;
+
+   return util_queue_fence_is_signalled(&prog->ready);
+}
+
+/* The application's thread is busy with preparing the next shader, or waits for
+ * this one, so leave one core to it. 0 compiles everything in that thread. */
+static void
+nvc0_screen_init_shader_queue(struct nvc0_screen *screen)
+{
+   const int cpus = util_get_cpu_caps()->nr_cpus;
+   const int threads = debug_get_num_option("NOUVEAU_SHADER_THREADS",
+                                            CLAMP(cpus - 1, 1, 8));
+
+   if (threads > 0)
+      util_queue_init(&screen->shader_queue, "sh", 64, threads,
+                      UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                      UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
+                      screen);
+}
+
 #define FAIL_SCREEN_INIT(str, err)                    \
    do {                                               \
       NOUVEAU_ERR(str, err);                          \
@@ -886,6 +924,9 @@ nvc0_screen_create(struct nouveau_device *dev)
    pscreen->get_sample_pixel_grid = nvc0_screen_get_sample_pixel_grid;
    pscreen->get_driver_query_info = nvc0_screen_get_driver_query_info;
    pscreen->get_driver_query_group_info = nvc0_screen_get_driver_query_group_info;
+   pscreen->set_max_shader_compiler_threads = nvc0_screen_set_max_shader_threads;
+   pscreen->is_parallel_shader_compilation_finished =
+      nvc0_screen_is_shader_finished;
 
    nvc0_screen_init_resource_functions(pscreen);
 
@@ -1369,6 +1410,8 @@ nvc0_screen_create(struct nouveau_device *dev)
    nvc0_init_shader_caps(screen);
    nvc0_init_compute_caps(screen);
    nvc0_init_screen_caps(screen);
+
+   nvc0_screen_init_shader_queue(screen);
 
    return &screen->base;
 

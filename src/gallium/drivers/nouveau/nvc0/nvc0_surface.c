@@ -1246,6 +1246,7 @@ nvc0_blit_select_vp(struct nvc0_blitctx *ctx)
       mtx_unlock(&blitter->mutex);
    }
    ctx->vp = blitter->vp;
+   nvc0_program_wait(ctx->vp);
 }
 
 static void
@@ -1267,6 +1268,7 @@ nvc0_blit_select_fp(struct nvc0_blitctx *ctx, const struct pipe_blit_info *info)
       mtx_unlock(&blitter->mutex);
    }
    ctx->fp = blitter->fp[targ][mode];
+   nvc0_program_wait(ctx->fp);
 }
 
 static void
@@ -2119,7 +2121,9 @@ nvc0_blitter_destroy(struct nvc0_screen *screen)
       for (m = 0; m < NV50_BLIT_MODES; ++m) {
          struct nvc0_program *prog = blitter->fp[i][m];
          if (prog) {
+            nvc0_program_wait(prog);
             nvc0_program_destroy(NULL, prog);
+            util_queue_fence_destroy(&prog->ready);
             ralloc_free((void *)prog->nir);
             FREE(prog);
          }
@@ -2127,7 +2131,9 @@ nvc0_blitter_destroy(struct nvc0_screen *screen)
    }
    if (blitter->vp) {
       struct nvc0_program *prog = blitter->vp;
+      nvc0_program_wait(prog);
       nvc0_program_destroy(NULL, prog);
+      util_queue_fence_destroy(&prog->ready);
       ralloc_free((void *)prog->nir);
       FREE(prog);
    }

@@ -758,6 +758,47 @@ out:
    return !ret;
 }
 
+static void
+nvc0_program_compile_job(void *job, void *gdata, int thread_index)
+{
+   struct nvc0_program *prog = job;
+   struct nvc0_screen *screen = gdata;
+
+   prog->translated = nvc0_program_translate(prog,
+                                             screen->base.device->chipset,
+                                             screen->base.disk_shader_cache,
+                                             NULL);
+   prog->failed = !prog->translated;
+}
+
+/* Compile a new program, in another thread if possible. */
+void
+nvc0_program_compile(struct nvc0_context *nvc0, struct nvc0_program *prog)
+{
+   struct nvc0_screen *screen = nvc0->screen;
+   struct util_debug_callback *debug = &nvc0->base.debug;
+   bool async = util_queue_is_initialized(&screen->shader_queue) &&
+      !debug->debug_message;
+
+#ifndef NDEBUG
+   /* don't mix the output of several programs */
+   if (debug_get_num_option("NV50_PROG_DEBUG", 0))
+      async = false;
+#endif
+
+   util_queue_fence_init(&prog->ready);
+   if (async) {
+      util_queue_add_job(&screen->shader_queue, prog, &prog->ready,
+                         nvc0_program_compile_job, NULL, 0);
+   } else {
+      prog->translated = nvc0_program_translate(prog,
+                                                screen->base.device->chipset,
+                                                screen->base.disk_shader_cache,
+                                                debug);
+      prog->failed = !prog->translated;
+   }
+}
+
 static inline int
 nvc0_program_alloc_code(struct nvc0_context *nvc0, struct nvc0_program *prog)
 {
@@ -1003,7 +1044,7 @@ nvc0_program_destroy(struct nvc0_context *nvc0, struct nvc0_program *prog)
       FREE(prog->tfb);
    }
 
-   memset(prog, 0, sizeof(*prog));
+   memset(prog, 0, offsetof(struct nvc0_program, ready));
 
    prog->nir = nir;
    prog->type = type;
