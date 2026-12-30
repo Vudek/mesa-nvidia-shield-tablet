@@ -327,12 +327,14 @@ nvc0_validate_scissor(struct nvc0_context *nvc0)
    int i;
    struct nouveau_pushbuf *push = nvc0->base.pushbuf;
 
-   if (!(nvc0->dirty_3d & NVC0_NEW_3D_SCISSOR) &&
-      nvc0->rast->pipe.scissor == nvc0->state.scissor)
-      return;
-
    if (nvc0->state.scissor != nvc0->rast->pipe.scissor)
       nvc0->scissors_dirty = (1 << NVC0_MAX_VIEWPORTS) - 1;
+
+   /* Don't rely on NVC0_NEW_3D_SCISSOR: it isn't set if the context became the
+    * current one before it had a rasterizer state.
+    */
+   if (!nvc0->scissors_dirty)
+      return;
 
    nvc0->state.scissor = nvc0->rast->pipe.scissor;
 
