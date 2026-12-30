@@ -1190,27 +1190,53 @@ nvc0_so_target_create(struct pipe_context *pipe,
    return &targ->pipe;
 }
 
-static void
-nvc0_so_target_save_offset(struct pipe_context *pipe,
-                           struct pipe_stream_output_target *ptarg,
-                           unsigned index, bool *serialize)
+/* Store the offsets of all targets, and set them up again for the next draw. */
+void
+nvc0_tfb_save_offsets(struct nvc0_context *nvc0)
 {
-   struct nvc0_so_target *targ = nvc0_so_target(ptarg);
+   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
+   bool serialize = true;
+   unsigned i;
 
-   if (*serialize) {
-      struct nvc0_context *nvc0 = nvc0_context(pipe);
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
 
-      *serialize = false;
-      simple_mtx_lock(&nvc0->screen->state_lock);
-      PUSH_SPACE(nvc0->base.pushbuf, 1);
-      IMMED_NVC0(nvc0->base.pushbuf, NVC0_3D(SERIALIZE), 0);
-      simple_mtx_unlock(&nvc0->screen->state_lock);
+   /* The GPU has the offsets of other targets if these weren't set up yet, or
+    * if another context was used since.
+    */
+   if (nvc0->dirty_3d & NVC0_NEW_3D_TFB_TARGETS)
+      return;
 
-      NOUVEAU_DRV_STAT(nouveau_screen(pipe->screen), gpu_serialize_count, 1);
+   for (i = 0; i < nvc0->num_tfbbufs; ++i) {
+      struct nvc0_so_target *targ = nvc0_so_target(nvc0->tfbbuf[i]);
+
+      if (!targ || targ->clean)
+         continue;
+
+      if (serialize) {
+         serialize = false;
+         PUSH_SPACE(push, 1);
+         IMMED_NVC0(push, NVC0_3D(SERIALIZE), 0);
+
+         NOUVEAU_DRV_STAT(&nvc0->screen->base, gpu_serialize_count, 1);
+      }
+      nvc0_hw_query_save_tfb_offset(nvc0, nvc0_query(targ->pq), i);
+      nvc0->tfb_offsets_unsent = true;
    }
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TFB);
+   nvc0->dirty_3d |= NVC0_NEW_3D_TFB_TARGETS;
+}
 
-   nvc0_query(targ->pq)->index = index;
-   pipe->end_query(pipe, targ->pq);
+/* Call this before another context becomes the current one. */
+void
+nvc0_tfb_release(struct nvc0_context *nvc0)
+{
+   nvc0_tfb_save_offsets(nvc0);
+
+   /* Each context has its own pushbuf, and this one has to come first. */
+   if (nvc0->tfb_offsets_unsent) {
+      nvc0->tfb_offsets_unsent = false;
+      PUSH_KICK(nvc0->base.pushbuf);
+   }
 }
 
 static void
@@ -1231,40 +1257,38 @@ nvc0_set_transform_feedback_targets(struct pipe_context *pipe,
                                     enum mesa_prim output_prim)
 {
    struct nvc0_context *nvc0 = nvc0_context(pipe);
+   bool changed = num_targets != nvc0->num_tfbbufs;
    unsigned i;
-   bool serialize = true;
 
    assert(num_targets <= 4);
    nvc0_batch_flush(nvc0);
 
+   for (i = 0; i < num_targets; ++i)
+      changed |= nvc0->tfbbuf[i] != targets[i] || offsets[i] != (unsigned)-1;
+   if (!changed)
+      return;
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   nvc0_tfb_save_offsets(nvc0);
+   for (i = 0; i < nvc0->num_tfbbufs; ++i) {
+      struct nvc0_so_target *targ = nvc0_so_target(nvc0->tfbbuf[i]);
+
+      /* Nothing was written since it was bound without its old offset. */
+      if (targ && targ->clean)
+         nvc0_hw_query_save_tfb_offset(nvc0, nvc0_query(targ->pq), -1);
+   }
+   nouveau_bufctx_reset(nvc0->bufctx_3d, NVC0_BIND_3D_TFB);
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+
    for (i = 0; i < num_targets; ++i) {
-      const bool changed = nvc0->tfbbuf[i] != targets[i];
-      const bool append = (offsets[i] == ((unsigned)-1));
-      if (!changed && append)
-         continue;
-      nvc0->tfbbuf_dirty |= 1 << i;
-
-      if (nvc0->tfbbuf[i] && changed)
-         nvc0_so_target_save_offset(pipe, nvc0->tfbbuf[i], i, &serialize);
-
-      if (targets[i] && !append)
+      if (targets[i] && offsets[i] != (unsigned)-1)
          nvc0_so_target(targets[i])->clean = true;
 
       pipe_so_target_reference(&nvc0->tfbbuf[i], targets[i]);
    }
-   for (; i < nvc0->num_tfbbufs; ++i) {
-      if (nvc0->tfbbuf[i]) {
-         nvc0->tfbbuf_dirty |= 1 << i;
-         nvc0_so_target_save_offset(pipe, nvc0->tfbbuf[i], i, &serialize);
-         pipe_so_target_reference(&nvc0->tfbbuf[i], NULL);
-      }
-   }
+   for (; i < nvc0->num_tfbbufs; ++i)
+      pipe_so_target_reference(&nvc0->tfbbuf[i], NULL);
    nvc0->num_tfbbufs = num_targets;
-
-   if (nvc0->tfbbuf_dirty) {
-      nvc0_bufctx_reset(nvc0, nvc0->bufctx_3d, NVC0_BIND_3D_TFB);
-      nvc0->dirty_3d |= NVC0_NEW_3D_TFB_TARGETS;
-   }
 }
 
 static bool

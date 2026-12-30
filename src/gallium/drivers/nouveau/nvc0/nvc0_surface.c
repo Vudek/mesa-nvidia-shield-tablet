@@ -1460,6 +1460,7 @@ nvc0_blitctx_pre_blit(struct nvc0_blitctx *ctx,
 
    nvc0->min_samples = 1;
 
+   nvc0_tfb_save_offsets(nvc0);
    ctx->saved.dirty_3d = nvc0->dirty_3d;
 
    nvc0->textures_dirty[4] |= 3;

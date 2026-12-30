@@ -54,6 +54,8 @@ void
 nvc0_hw_query_pushbuf_submit(struct nouveau_pushbuf *, struct nvc0_query *,
                              unsigned);
 void
+nvc0_hw_query_save_tfb_offset(struct nvc0_context *, struct nvc0_query *, int);
+void
 nvc0_hw_query_fifo_wait(struct nvc0_context *, struct nvc0_query *);
 bool
 nvc0_hw_query_wait_locked(struct nvc0_context *, struct nvc0_query *);

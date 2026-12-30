@@ -366,9 +366,6 @@ nvc0_tfb_validate(struct nvc0_context *nvc0)
 
       BCTX_REFN(nvc0->bufctx_3d, 3D_TFB, buf, WR);
 
-      if (!(nvc0->tfbbuf_dirty & (1 << b)))
-         continue;
-
       if (!targ->clean)
          nvc0_hw_query_fifo_wait(nvc0, nvc0_query(targ->pq));
       PUSH_SPACE_EX(push, 0, 0, 1);
