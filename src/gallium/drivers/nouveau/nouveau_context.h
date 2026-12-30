@@ -39,6 +39,11 @@ struct nouveau_context {
                                       struct pipe_resource *,
                                       int ref);
 
+   /* Make sure that the context which used the GPU last looks up its resources
+    * again before it does so the next time, unless it's this one. The caller
+    * holds batch_lock. NULL if the driver doesn't support that. */
+   void (*release_other_context)(struct nouveau_context *);
+
    /* Flush any userspace-batched command stream before an operation that
     * needs GPU ordering/visibility or switches the active bufctx. */
    void (*flush_batch)(struct nouveau_context *nv);
