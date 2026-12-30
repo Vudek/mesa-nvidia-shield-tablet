@@ -768,6 +768,7 @@ nvc0_program_compile_job(void *job, void *gdata, int thread_index)
                                              screen->base.device->chipset,
                                              screen->base.disk_shader_cache,
                                              NULL);
+   prog->failed = !prog->translated;
 }
 
 /* Compile a new program, in another thread if possible. */
@@ -786,14 +787,16 @@ nvc0_program_compile(struct nvc0_context *nvc0, struct nvc0_program *prog)
 #endif
 
    util_queue_fence_init(&prog->ready);
-   if (async)
+   if (async) {
       util_queue_add_job(&screen->shader_queue, prog, &prog->ready,
                          nvc0_program_compile_job, NULL, 0);
-   else
+   } else {
       prog->translated = nvc0_program_translate(prog,
                                                 screen->base.device->chipset,
                                                 screen->base.disk_shader_cache,
                                                 debug);
+      prog->failed = !prog->translated;
+   }
 }
 
 static inline int

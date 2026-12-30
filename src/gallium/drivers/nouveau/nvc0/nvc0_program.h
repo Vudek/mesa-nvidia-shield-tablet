@@ -27,6 +27,7 @@ struct nvc0_program {
 
    uint8_t type;
    bool translated;
+   bool failed; /* can't be compiled, don't try again */
    bool need_tls;
    uint8_t num_gprs;
 
