@@ -518,11 +518,19 @@ util_queue_kill_threads_locked(struct util_queue *queue,
 
    /* Wait for threads to terminate. */
    if (keep_num_threads < old_num_threads) {
+      /* A job that is added in the meantime must not start threads. They would
+       * replace those that are joined, or keep them from terminating.
+       */
+      const bool on_demand = queue->create_threads_on_demand;
+      queue->create_threads_on_demand = false;
+
       /* We need to unlock the mutex to allow threads to terminate. */
       mtx_unlock(&queue->lock);
       for (unsigned i = keep_num_threads; i < old_num_threads; i++)
          thrd_join(queue->threads[i], NULL);
       mtx_lock(&queue->lock);
+
+      queue->create_threads_on_demand = on_demand;
    }
 }
 
