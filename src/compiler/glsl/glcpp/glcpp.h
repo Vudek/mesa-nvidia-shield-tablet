@@ -190,6 +190,9 @@ struct glcpp_parser {
 	linear_ctx *linalloc;
 	yyscan_t scanner;
 	struct hash_table *defines;
+	/* For each first character, the lengths of the defined names, both
+	 * modulo 64. Names that aren't in here don't need a hash lookup. */
+	uint64_t define_filter[64];
 	active_list_t *active;
 	int lexing_directive;
 	int lexing_version_directive;
