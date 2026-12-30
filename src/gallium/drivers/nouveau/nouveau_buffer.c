@@ -370,13 +370,17 @@ nouveau_transfer_write(struct nouveau_context *nv, struct nouveau_transfer *tx,
    /* The memory of transfers can only be freed after the submission. */
    if (tx->bo)
       nv->fence->work_bytes += size;
-   const bool submit = nouveau_fence_full(nv->fence);
+   struct nouveau_fence *submit = NULL;
+   if (nouveau_fence_full(nv->fence))
+      nouveau_fence_ref(nv->fence, &submit, nv->screen);
 
    if (nv->batch_lock)
       simple_mtx_unlock(nv->batch_lock);
 
-   if (submit)
-      nouveau_fence_submit(buf->fence);
+   if (submit) {
+      nouveau_fence_submit(submit);
+      nouveau_fence_ref(NULL, &submit, nv->screen);
+   }
 }
 
 /* Does a CPU wait for the buffer's backing data to become reliably accessible
@@ -386,44 +390,45 @@ static inline bool
 nouveau_buffer_sync(struct nouveau_context *nv,
                     struct nv04_resource *buf, unsigned rw)
 {
-   if (rw == PIPE_MAP_READ) {
-      if (!buf->fence_wr)
-         return true;
-      NOUVEAU_DRV_STAT_RES(buf, buf_non_kernel_fence_sync_count,
-                           !nouveau_fence_signalled(buf->fence_wr));
-      if (!nouveau_fence_wait(buf->fence_wr, &nv->debug))
-         return false;
-   } else {
-      if (!buf->fence)
-         return true;
-      NOUVEAU_DRV_STAT_RES(buf, buf_non_kernel_fence_sync_count,
-                           !nouveau_fence_signalled(buf->fence));
-      if (!nouveau_fence_wait(buf->fence, &nv->debug))
-         return false;
+   struct nouveau_fence *fence =
+      nouveau_fence_get(nv->screen, rw == PIPE_MAP_READ ? &buf->fence_wr : &buf->fence);
+   bool ret;
 
-      nouveau_fence_ref(NULL, &buf->fence, nv->screen);
-   }
-   nouveau_fence_ref(NULL, &buf->fence_wr, nv->screen);
+   if (!fence)
+      return true;
+   NOUVEAU_DRV_STAT_RES(buf, buf_non_kernel_fence_sync_count,
+                        !nouveau_fence_signalled(fence));
+   ret = nouveau_fence_wait(fence, &nv->debug);
+   nouveau_fence_ref(NULL, &fence, nv->screen);
+   if (!ret)
+      return false;
+
+   /* Keep a new fence that another context has set in the meantime. */
+   if (rw != PIPE_MAP_READ)
+      nouveau_fence_drop_signalled(nv->screen, &buf->fence);
+   nouveau_fence_drop_signalled(nv->screen, &buf->fence_wr);
 
    return true;
 }
 
 static inline void
-nouveau_buffer_submit(struct nv04_resource *buf, unsigned rw)
+nouveau_buffer_submit(struct nouveau_context *nv,
+                      struct nv04_resource *buf, unsigned rw)
 {
-   struct nouveau_fence *fence = rw == PIPE_MAP_READ ? buf->fence_wr : buf->fence;
+   struct nouveau_fence *fence =
+      nouveau_fence_get(nv->screen, rw == PIPE_MAP_READ ? &buf->fence_wr : &buf->fence);
 
-   if (fence)
+   if (fence) {
       nouveau_fence_submit(fence);
+      nouveau_fence_ref(NULL, &fence, nv->screen);
+   }
 }
 
 static inline bool
 nouveau_buffer_busy(struct nv04_resource *buf, unsigned rw)
 {
-   if (rw == PIPE_MAP_READ)
-      return (buf->fence_wr && !nouveau_fence_signalled(buf->fence_wr));
-   else
-      return (buf->fence && !nouveau_fence_signalled(buf->fence));
+   return nouveau_fence_busy(nouveau_screen(buf->base.screen),
+                             rw == PIPE_MAP_READ ? &buf->fence_wr : &buf->fence);
 }
 
 static inline void
@@ -753,7 +758,7 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
                             PIPE_MAP_PERSISTENT))) {
          /* Discarding was not possible, must sync because
           * subsequent transfers might use UNSYNCHRONIZED. */
-         nouveau_buffer_submit(buf, usage & PIPE_MAP_READ_WRITE);
+         nouveau_buffer_submit(nv, buf, usage & PIPE_MAP_READ_WRITE);
          nouveau_buffer_sync(nv, buf, usage & PIPE_MAP_READ_WRITE);
       } else
       if (usage & PIPE_MAP_DISCARD_RANGE) {
@@ -769,7 +774,7 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
          if (usage & PIPE_MAP_DONTBLOCK)
             map = NULL;
          else {
-            nouveau_buffer_submit(buf, usage & PIPE_MAP_READ_WRITE);
+            nouveau_buffer_submit(nv, buf, usage & PIPE_MAP_READ_WRITE);
             nouveau_buffer_sync(nv, buf, usage & PIPE_MAP_READ_WRITE);
          }
       } else {

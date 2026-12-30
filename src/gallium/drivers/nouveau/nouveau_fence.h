@@ -92,6 +92,11 @@ void nouveau_fence_ref_current(struct nouveau_context *, struct nouveau_fence **
 void nouveau_fence_submit(struct nouveau_fence *);
 bool nouveau_fence_wait(struct nouveau_fence *, struct util_debug_callback *);
 bool nouveau_fence_signalled(struct nouveau_fence *);
+struct nouveau_fence *nouveau_fence_get(struct nouveau_screen *,
+                                        struct nouveau_fence **);
+bool nouveau_fence_busy(struct nouveau_screen *, struct nouveau_fence **);
+void nouveau_fence_drop_signalled(struct nouveau_screen *,
+                                  struct nouveau_fence **);
 void nouveau_fence_ref(struct nouveau_fence *, struct nouveau_fence **,
                        struct nouveau_screen *);
 

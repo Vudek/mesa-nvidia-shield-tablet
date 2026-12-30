@@ -856,9 +856,8 @@ nvc0_draw_indirect(struct nvc0_context *nvc0, const struct pipe_draw_info *info,
    PUSH_SPACE(push, 7);
 
    /* must make FIFO wait for engines idle before continuing to process */
-   if ((buf->fence_wr && !nouveau_fence_signalled(buf->fence_wr)) ||
-       (buf_count && buf_count->fence_wr &&
-        !nouveau_fence_signalled(buf_count->fence_wr))) {
+   if (nouveau_fence_busy(&screen->base, &buf->fence_wr) ||
+       (buf_count && nouveau_fence_busy(&screen->base, &buf_count->fence_wr))) {
       IMMED_NVC0(push, SUBC_3D(NV10_SUBCHAN_REF_CNT), 0);
    }
 

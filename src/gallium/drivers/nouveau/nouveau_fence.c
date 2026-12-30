@@ -516,3 +516,48 @@ nouveau_fence_signalled(struct nouveau_fence *fence)
    simple_mtx_unlock(&screen->fence.lock);
    return ret;
 }
+
+/* The functions below are for the fences of resources. If a resource is shared
+ * between contexts, another thread can replace its fence and free the old one
+ * at any time. So only look at the fence with the lock, or with a reference.
+ */
+
+/* Returns a new reference to the fence, or NULL if there is none. */
+struct nouveau_fence *
+nouveau_fence_get(struct nouveau_screen *screen, struct nouveau_fence **fence)
+{
+   struct nouveau_fence *ref = NULL;
+
+   if (p_atomic_read(fence)) {
+      simple_mtx_lock(&screen->fence.lock);
+      _nouveau_fence_ref(*fence, &ref);
+      simple_mtx_unlock(&screen->fence.lock);
+   }
+   return ref;
+}
+
+bool
+nouveau_fence_busy(struct nouveau_screen *screen, struct nouveau_fence **fence)
+{
+   bool busy = false;
+
+   if (p_atomic_read(fence)) {
+      simple_mtx_lock(&screen->fence.lock);
+      busy = *fence && !_nouveau_fence_signalled(*fence);
+      simple_mtx_unlock(&screen->fence.lock);
+   }
+   return busy;
+}
+
+/* Doesn't check if the GPU has reached the fence in the meantime. */
+void
+nouveau_fence_drop_signalled(struct nouveau_screen *screen,
+                             struct nouveau_fence **fence)
+{
+   if (p_atomic_read(fence)) {
+      simple_mtx_lock(&screen->fence.lock);
+      if (*fence && (*fence)->state == NOUVEAU_FENCE_STATE_SIGNALLED)
+         _nouveau_fence_ref(NULL, fence);
+      simple_mtx_unlock(&screen->fence.lock);
+   }
+}

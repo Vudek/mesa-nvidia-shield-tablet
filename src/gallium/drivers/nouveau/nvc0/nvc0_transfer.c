@@ -385,11 +385,14 @@ nvc0_mt_sync(struct nvc0_context *nvc0, struct nv50_miptree *mt, unsigned usage)
    }
 
    struct nouveau_fence *fence =
-      (usage & PIPE_MAP_WRITE) ? mt->base.fence : mt->base.fence_wr;
+      nouveau_fence_get(&nvc0->screen->base,
+                        (usage & PIPE_MAP_WRITE) ? &mt->base.fence : &mt->base.fence_wr);
    if (!fence)
       return true;
    nouveau_fence_submit(fence);
-   return nouveau_fence_wait(fence, &nvc0->base.debug);
+   const bool ret = nouveau_fence_wait(fence, &nvc0->base.debug);
+   nouveau_fence_ref(NULL, &fence, &nvc0->screen->base);
+   return ret;
 }
 
 /* Return a referenced BO for a readback larger than the mm slab pool.
