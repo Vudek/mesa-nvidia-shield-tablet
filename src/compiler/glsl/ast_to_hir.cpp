@@ -5299,6 +5299,7 @@ ast_declarator_list::hir(ir_exec_list *instructions,
     * This is done here, based on the layout qualifier and the type of the image var
     */
    if (this->type->qualifier.flags.q.explicit_image_format &&
+         this->type->specifier->type &&
          glsl_type_is_image(this->type->specifier->type) &&
          this->type->qualifier.image_base_type == GLSL_TYPE_VOID) {
       /*     "The ARB_shader_image_load_store says:
