@@ -265,7 +265,7 @@ struct nvc0_context {
 
    bool vbo_push_hint;
 
-   uint8_t tfbbuf_dirty;
+   bool tfb_offsets_unsent; /* saved, but maybe still in the pushbuf */
    struct pipe_stream_output_target *tfbbuf[4];
    unsigned num_tfbbufs;
 
@@ -421,6 +421,8 @@ void nvc0_fragprog_validate(struct nvc0_context *);
 void nvc0_compprog_validate(struct nvc0_context *);
 
 void nvc0_tfb_validate(struct nvc0_context *);
+void nvc0_tfb_save_offsets(struct nvc0_context *);
+void nvc0_tfb_release(struct nvc0_context *);
 void nvc0_layer_validate(struct nvc0_context *);
 
 /* nvc0_state.c */

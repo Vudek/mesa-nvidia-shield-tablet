@@ -305,15 +305,30 @@ nvc0_hw_end_query(struct nvc0_context *nvc0, struct nvc0_query *q)
       /* This query is not issued on GPU because disjoint is forced to false */
       hq->state = NVC0_HW_QUERY_STATE_READY;
       break;
-   case NVC0_HW_QUERY_TFB_BUFFER_OFFSET:
-      /* indexed by TFB buffer instead of by vertex stream */
-      nvc0_hw_query_get(push, q, 0x00, 0x0d005002 | (q->index << 5));
-      break;
    default:
       break;
    }
    nouveau_fence_ref(nvc0->base.fence, &hq->fence, nvc0->base.screen);
    simple_mtx_unlock(&nvc0->screen->state_lock);
+}
+
+/* Store how much was written to a transform feedback buffer. Its index is the
+ * one of the buffer, not of the vertex stream. If it's negative, store 0.
+ */
+void
+nvc0_hw_query_save_tfb_offset(struct nvc0_context *nvc0, struct nvc0_query *q,
+                              int index)
+{
+   struct nvc0_hw_query *hq = nvc0_hw_query(q);
+
+   assert(q->type == NVC0_HW_QUERY_TFB_BUFFER_OFFSET);
+   simple_mtx_assert_locked(&nvc0->screen->state_lock);
+
+   hq->sequence++;
+   hq->state = NVC0_HW_QUERY_STATE_ENDED;
+   nvc0_hw_query_get(nvc0->base.pushbuf, q, 0x00,
+                     index < 0 ? 0x00005002 : 0x0d005002 | (index << 5));
+   nouveau_fence_ref(nvc0->base.fence, &hq->fence, nvc0->base.screen);
 }
 
 /* Waits for the result of a query while the caller has state_lock, which has to

@@ -552,6 +552,7 @@ nvc0_release_current_context(struct nvc0_screen *screen)
 
    if (screen->cur_ctx) {
       nvc0_batch_flush_locked(screen->cur_ctx);
+      nvc0_tfb_release(screen->cur_ctx);
       nvc0_screen_save_state(screen);
    }
 }
