@@ -513,6 +513,23 @@ public:
    inline void checkTail() const;
 
 private:
+   class Range;
+
+public:
+   // For comparing one interval with many others, each of which must not start
+   // before the previous one.
+   class Cursor
+   {
+   public:
+      inline Cursor(const Interval& interval) : pos(interval.head) { }
+
+      inline bool overlaps(const Interval&);
+
+   private:
+      const Range *pos; // the ones before end too early
+   };
+
+private:
    class Range
    {
    public:
@@ -541,6 +558,24 @@ private:
    Range *head;
    Range *tail;
 };
+
+inline bool Interval::Cursor::overlaps(const Interval& that)
+{
+   while (pos && pos->end <= that.head->bgn)
+      pos = pos->next;
+
+   const Range *a = pos, *b = that.head;
+   while (a && b) {
+      if (b->bgn < a->end &&
+          b->end > a->bgn)
+         return true;
+      if (a->end <= b->bgn)
+         a = a->next;
+      else
+         b = b->next;
+   }
+   return false;
+}
 
 class BitSet
 {

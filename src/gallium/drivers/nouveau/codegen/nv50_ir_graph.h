@@ -49,7 +49,7 @@ public:
          CROSS, // e.g. loop break
       };
 
-      Edge(Node *dst, Node *src, Type kind, MemoryPool *pool);
+      Edge(Node *dst, Node *src, Type kind);
       ~Edge() { unlink(); }
 
       inline Node *getOrigin() const { return origin; }
@@ -57,8 +57,6 @@ public:
 
       inline Type getType() const { return type; }
       const char *typeStr() const;
-
-      int data; // for the user of the graph, -1 at first
 
    private:
       Node *origin;
@@ -68,10 +66,7 @@ public:
       Edge *next[2]; // next edge outgoing/incident from/to origin/target
       Edge *prev[2];
 
-      MemoryPool *pool; // where the edge was allocated, or NULL
-
       void unlink();
-      void destroy();
 
       friend class Graph;
    };
@@ -112,8 +107,7 @@ public:
       Node(void *);
       ~Node() { cut(); }
 
-      // If a pool for edges is given, it has to outlive the edge.
-      void attach(Node *, Edge::Type, MemoryPool *pool = NULL);
+      void attach(Node *, Edge::Type);
       bool detach(Node *);
       void cut();
 

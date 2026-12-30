@@ -687,33 +687,29 @@ public:
    void printNodeInfo() const;
 
 private:
-   class RIG_Node : public Graph::Node
+   class RIG_Node
    {
    public:
       RIG_Node();
 
       void init(const RegisterSet&, LValue *);
 
-      void addInterference(RIG_Node *, MemoryPool& edges);
       void addRegPreference(RIG_Node *);
 
-      inline LValue *getValue() const
-      {
-         return reinterpret_cast<LValue *>(data);
-      }
-      inline void setValue(LValue *lval) { data = lval; }
+      inline LValue *getValue() const { return value; }
+      inline void setValue(LValue *lval) { value = lval; }
 
       inline uint8_t getCompMask() const
       {
          return ((1 << colors) - 1) << (reg & 7);
       }
 
-      static inline RIG_Node *get(const Graph::EdgeIterator& ei)
-      {
-         return static_cast<RIG_Node *>(ei.getNode());
-      }
+   private:
+      LValue *value;
 
    public:
+      uint32_t firstNeighbour; // in neighbours, until that of the next node
+
       uint32_t degree;
       uint16_t degreeLimit; // if deg < degLimit, node is trivially colourable
       uint16_t maxReg;
@@ -736,7 +732,22 @@ private:
    };
 
 private:
+   struct Neighbour
+   {
+      uint32_t node;
+      int32_t overlap; // index in overlaps, -1 if none of them is compound
+   };
+
    inline RIG_Node *getNode(const LValue *v) const { return &nodes[v->id]; }
+
+   inline const Neighbour *neighboursBegin(const RIG_Node *n) const
+   {
+      return neighbours.data() + n->firstNeighbour;
+   }
+   inline const Neighbour *neighboursEnd(const RIG_Node *n) const
+   {
+      return neighbours.data() + n[1].firstNeighbour;
+   }
 
    void buildRIG(ArrayList&);
    bool coalesce(ArrayList&);
@@ -756,23 +767,23 @@ private:
    bool coalesceValues(Value *, Value *, bool force);
    void makeCompound(Instruction *, bool isSplit);
 
-   inline void checkInterference(const RIG_Node *, Graph::EdgeIterator&);
-
-   inline void insertOrderedTail(std::list<RIG_Node *>&, RIG_Node *);
-   void checkList(std::list<RIG_Node *>&);
+   inline void checkInterference(const RIG_Node *, const Neighbour&);
 
 private:
    std::stack<uint32_t> stack;
-
-   MemoryPool edges; // of the interference graph, there can be very many
 
    // list headers for simplify() phase
    RIG_Node lo[2];
    RIG_Node hi;
 
-   Graph RIG;
-   RIG_Node *nodes;
+   // The interference graph. There can be very many edges, and they are visited
+   // several times, so they are in one array, ordered by node.
+   RIG_Node *nodes; // with one more at the end
    unsigned int nodeCount;
+   std::vector<Neighbour> neighbours;
+   // Mask of the overlapping components of compound values, -1 if not known.
+   // The nodes are coloured several times, but their live ranges stay.
+   std::vector<int16_t> overlaps;
 
    Function *func;
    Program *prog;
@@ -814,8 +825,8 @@ private:
 
 const GCRA::RelDegree GCRA::relDegree;
 
-GCRA::RIG_Node::RIG_Node() : Node(NULL), degree(0), degreeLimit(0), maxReg(0),
-   colors(0), f(FILE_NULL), reg(0), weight(0), next(this), prev(this)
+GCRA::RIG_Node::RIG_Node() : value(NULL), firstNeighbour(0), degree(0),
+   degreeLimit(0), maxReg(0), colors(0), f(FILE_NULL), reg(0), weight(0), next(this), prev(this)
 {
 }
 
@@ -831,10 +842,9 @@ GCRA::printNodeInfo() const
            nodes[i].weight,
            nodes[i].degree, nodes[i].degreeLimit);
 
-      for (Graph::EdgeIterator ei = nodes[i].outgoing(); !ei.end(); ei.next())
-         INFO(" %%%i", RIG_Node::get(ei)->getValue()->id);
-      for (Graph::EdgeIterator ei = nodes[i].incident(); !ei.end(); ei.next())
-         INFO(" %%%i", RIG_Node::get(ei)->getValue()->id);
+      for (const Neighbour *n = neighboursBegin(&nodes[i]);
+           n != neighboursEnd(&nodes[i]); ++n)
+         INFO(" %%%i", nodes[n->node].getValue()->id);
       INFO("\n");
    }
 }
@@ -1179,22 +1189,12 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
 }
 
 void
-GCRA::RIG_Node::addInterference(RIG_Node *node, MemoryPool& edges)
-{
-   this->degree += relDegree[node->colors][colors];
-   node->degree += relDegree[colors][node->colors];
-
-   this->attach(node, Graph::Edge::CROSS, &edges);
-}
-
-void
 GCRA::RIG_Node::addRegPreference(RIG_Node *node)
 {
    prefRegs.push_back(node);
 }
 
 GCRA::GCRA(Function *fn, SpillCodeInserter& spill, MergedDefs& mergedDefs) :
-   edges(sizeof(Graph::Edge), 8),
    nodes(NULL),
    nodeCount(0),
    func(fn),
@@ -1212,71 +1212,86 @@ GCRA::~GCRA()
 }
 
 void
-GCRA::checkList(std::list<RIG_Node *>& lst)
-{
-   GCRA::RIG_Node *prev = NULL;
-
-   for (std::list<RIG_Node *>::iterator it = lst.begin();
-        it != lst.end();
-        ++it) {
-      assert((*it)->getValue()->join == (*it)->getValue());
-      if (prev)
-         assert(prev->livei.begin() <= (*it)->livei.begin());
-      prev = *it;
-   }
-}
-
-void
-GCRA::insertOrderedTail(std::list<RIG_Node *>& list, RIG_Node *node)
-{
-   if (node->livei.isEmpty())
-      return;
-   // only the intervals of joined values don't necessarily arrive in order
-   std::list<RIG_Node *>::iterator prev, it;
-   for (it = list.end(); it != list.begin(); it = prev) {
-      prev = it;
-      --prev;
-      if ((*prev)->livei.begin() <= node->livei.begin())
-         break;
-   }
-   list.insert(it, node);
-}
-
-void
 GCRA::buildRIG(ArrayList& insns)
 {
-   std::list<RIG_Node *> values, active;
+   struct Active
+   {
+      uint32_t node;
+      int end;
+      Interval::Cursor pos;
+   };
+   std::vector<uint32_t> values;
+   std::vector<Active> active[LAST_REGISTER_FILE + 1];
+   std::vector<std::pair<uint32_t, uint32_t>> edges;
+
+   auto addValue = [&](const LValue *val) {
+      if (!getNode(val)->livei.isEmpty())
+         values.push_back(val->id);
+   };
 
    for (std::deque<ValueDef>::iterator it = func->ins.begin();
         it != func->ins.end(); ++it)
-      insertOrderedTail(values, getNode(it->get()->asLValue()));
+      addValue(it->get()->asLValue());
 
    for (unsigned int i = 0; i < insns.getSize(); ++i) {
       Instruction *insn = reinterpret_cast<Instruction *>(insns.get(i));
       for (int d = 0; insn->defExists(d); ++d)
          if (insn->getDef(d)->reg.file <= LAST_REGISTER_FILE &&
              insn->getDef(d)->rep() == insn->getDef(d))
-            insertOrderedTail(values, getNode(insn->getDef(d)->asLValue()));
+            addValue(insn->getDef(d)->asLValue());
    }
-   checkList(values);
+   // only the intervals of joined values don't necessarily arrive in order
+   std::stable_sort(values.begin(), values.end(), [&](uint32_t a, uint32_t b) {
+      return nodes[a].livei.begin() < nodes[b].livei.begin();
+   });
 
-   while (!values.empty()) {
-      RIG_Node *cur = values.front();
+   for (const uint32_t id : values) {
+      RIG_Node *const cur = &nodes[id];
+      const int begin = cur->livei.begin();
+      std::vector<Active>& list = active[cur->f];
+      size_t n = 0;
 
-      for (std::list<RIG_Node *>::iterator it = active.begin();
-           it != active.end();) {
-         RIG_Node *node = *it;
+      assert(cur->getValue()->join == cur->getValue());
 
-         if (node->livei.end() <= cur->livei.begin()) {
-            it = active.erase(it);
-         } else {
-            if (node->f == cur->f && node->livei.overlaps(cur->livei))
-               cur->addInterference(node, edges);
-            ++it;
+      for (Active& a : list) {
+         if (a.end <= begin)
+            continue;
+         if (a.pos.overlaps(cur->livei)) {
+            RIG_Node *const node = &nodes[a.node];
+            cur->degree += relDegree[node->colors][cur->colors];
+            node->degree += relDegree[cur->colors][node->colors];
+            edges.push_back({ id, a.node });
          }
+         list[n++] = a;
       }
-      values.pop_front();
-      active.push_back(cur);
+      list.erase(list.begin() + n, list.end());
+      list.push_back({ id, cur->livei.end(), Interval::Cursor(cur->livei) });
+   }
+
+   // Sort the edges by node. First come the ones to nodes that start before,
+   // then the ones to nodes that start after, each beginning with the last.
+   std::vector<uint32_t> pos(nodeCount * 2 + 1, 0);
+   for (const auto& e : edges) {
+      ++pos[e.first * 2 + 1];
+      ++pos[e.second * 2 + 2];
+   }
+   for (unsigned int i = 0; i < nodeCount * 2; ++i)
+      pos[i + 1] += pos[i];
+   for (unsigned int i = 0; i <= nodeCount; ++i)
+      nodes[i].firstNeighbour = pos[i * 2];
+
+   neighbours.resize(edges.size() * 2);
+   overlaps.clear();
+   for (size_t i = edges.size(); i-- > 0;) {
+      const uint32_t a = edges[i].first, b = edges[i].second;
+      int32_t overlap = -1;
+
+      if (nodes[a].getValue()->compound | nodes[b].getValue()->compound) {
+         overlap = overlaps.size();
+         overlaps.push_back(-1);
+      }
+      neighbours[pos[a * 2]++] = { b, overlap };
+      neighbours[pos[b * 2 + 1]++] = { a, overlap };
    }
 }
 
@@ -1339,11 +1354,9 @@ GCRA::simplifyEdge(RIG_Node *a, RIG_Node *b)
 void
 GCRA::simplifyNode(RIG_Node *node)
 {
-   for (Graph::EdgeIterator ei = node->outgoing(); !ei.end(); ei.next())
-      simplifyEdge(node, RIG_Node::get(ei));
-
-   for (Graph::EdgeIterator ei = node->incident(); !ei.end(); ei.next())
-      simplifyEdge(node, RIG_Node::get(ei));
+   for (const Neighbour *n = neighboursBegin(node);
+        n != neighboursEnd(node); ++n)
+      simplifyEdge(node, &nodes[n->node]);
 
    DLLIST_DEL(node);
    stack.push(node->getValue()->id);
@@ -1392,21 +1405,20 @@ GCRA::simplify()
 }
 
 void
-GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
+GCRA::checkInterference(const RIG_Node *node, const Neighbour& neighbour)
 {
-   const RIG_Node *intf = RIG_Node::get(ei);
+   const RIG_Node *intf = &nodes[neighbour.node];
 
    if (intf->reg < 0)
       return;
-   LValue *vA = node->getValue();
-   LValue *vB = intf->getValue();
 
-   const uint8_t intfMask = intf->getCompMask();
+   if (neighbour.overlap >= 0) {
+      LValue *vA = node->getValue();
+      LValue *vB = intf->getValue();
+      const uint8_t intfMask = intf->getCompMask();
 
-   if (vA->compound | vB->compound) {
       // NOTE: this only works for >aligned< register tuples !
-      // The nodes are coloured several times, but their live ranges stay.
-      int& overlap = ei.getEdge()->data;
+      int16_t& overlap = overlaps[neighbour.overlap];
       if (overlap < 0) {
          overlap = 0;
          for (const ValueDef *D : mergedDefs(vA)) {
@@ -1435,7 +1447,8 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
    } else {
       INFO_DBG(prog->dbgFlags, REG_ALLOC,
                "(%%%i) X (%%%i): $r%i + %u\n",
-               vA->id, vB->id, intf->reg, intf->colors);
+               node->getValue()->id, intf->getValue()->id,
+               intf->reg, intf->colors);
       regs.occupy(node->f, intf->reg, intf->colors);
    }
 }
@@ -1522,10 +1535,9 @@ GCRA::colorNodes(const std::vector<uint32_t>& order, int limit)
       INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nNODE[%%%i, %u colors]\n",
                node->getValue()->id, node->colors);
 
-      for (Graph::EdgeIterator ei = node->outgoing(); !ei.end(); ei.next())
-         checkInterference(node, ei);
-      for (Graph::EdgeIterator ei = node->incident(); !ei.end(); ei.next())
-         checkInterference(node, ei);
+      for (const Neighbour *n = neighboursBegin(node);
+           n != neighboursEnd(node); ++n)
+         checkInterference(node, *n);
 
       if (!node->prefRegs.empty()) {
          for (std::list<RIG_Node *>::const_iterator it = node->prefRegs.begin();
@@ -1665,14 +1677,13 @@ GCRA::allocateRegisters(ArrayList& insns)
             "allocateRegisters to %u instructions\n", insns.getSize());
 
    nodeCount = func->allLValues.getSize();
-   nodes = new RIG_Node[nodeCount];
+   nodes = new RIG_Node[nodeCount + 1];
    if (!nodes)
       return false;
    for (unsigned int i = 0; i < nodeCount; ++i) {
       LValue *lval = reinterpret_cast<LValue *>(func->allLValues.get(i));
       if (lval) {
          nodes[i].init(regs, lval);
-         RIG.insert(&nodes[i]);
 
          if (lval->inFile(FILE_GPR) && lval->getInsn() != NULL) {
             Instruction *insn = lval->getInsn();

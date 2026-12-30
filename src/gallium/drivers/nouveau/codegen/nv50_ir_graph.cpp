@@ -92,10 +92,9 @@ Graph::Node::Node(void *priv) : data(priv),
    // nothing to do
 }
 
-void Graph::Node::attach(Node *node, Edge::Type kind, MemoryPool *pool)
+void Graph::Node::attach(Node *node, Edge::Type kind)
 {
-   void *mem = pool ? pool->allocate() : ::operator new(sizeof(Edge));
-   Edge *edge = new (mem) Edge(this, node, kind, pool);
+   Edge *edge = new Edge(this, node, kind);
 
    // insert head
    if (this->out) {
@@ -137,7 +136,7 @@ bool Graph::Node::detach(Graph::Node *node)
       ERROR("no such node attached\n");
       return false;
    }
-   ei.getEdge()->destroy();
+   delete ei.getEdge();
    return true;
 }
 
@@ -145,9 +144,9 @@ bool Graph::Node::detach(Graph::Node *node)
 void Graph::Node::cut()
 {
    while (out)
-      out->destroy();
+      delete out;
    while (in)
-      in->destroy();
+      delete in;
 
    if (graph) {
       if (graph->root == this)
@@ -156,8 +155,7 @@ void Graph::Node::cut()
    }
 }
 
-Graph::Edge::Edge(Node *org, Node *tgt, Type kind, MemoryPool *pool)
-   : data(-1), pool(pool)
+Graph::Edge::Edge(Node *org, Node *tgt, Type kind)
 {
    target = tgt;
    origin = org;
@@ -165,17 +163,6 @@ Graph::Edge::Edge(Node *org, Node *tgt, Type kind, MemoryPool *pool)
 
    next[0] = next[1] = this;
    prev[0] = prev[1] = this;
-}
-
-void Graph::Edge::destroy()
-{
-   MemoryPool *const p = pool;
-
-   this->~Edge();
-   if (p)
-      p->release(this);
-   else
-      ::operator delete(this);
 }
 
 bool
