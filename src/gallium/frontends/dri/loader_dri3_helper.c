@@ -1408,6 +1408,22 @@ has_supported_modifier(struct loader_dri3_drawable *draw, unsigned int format,
    return found;
 }
 
+/* The X server only shows a buffer directly if its window covers the whole
+ * screen, otherwise it copies it with the GPU. On Tegra the display can't read
+ * compressed images, but the GPU of the X server can. So tell the driver.
+ */
+static bool
+dri3_is_always_copied(const struct loader_dri3_drawable *draw,
+                      int width, int height)
+{
+   struct pipe_screen *pscreen = draw->dri_screen_render_gpu->base.screen;
+
+   return draw->type == LOADER_DRI3_DRAWABLE_WINDOW && draw->screen &&
+          (width != draw->screen->width_in_pixels ||
+           height != draw->screen->height_in_pixels) &&
+          !strcmp(pscreen->get_name(pscreen), "tegra");
+}
+
 /** loader_dri3_alloc_render_buffer
  *
  * Use the driver createImage function to construct a struct dri_image, then
@@ -1510,7 +1526,8 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
                                        width, height, format,
                                        modifiers, count,
                                        __DRI_IMAGE_USE_SHARE |
-                                       __DRI_IMAGE_USE_SCANOUT |
+                                       (dri3_is_always_copied(draw, width, height) ?
+                                        0 : __DRI_IMAGE_USE_SCANOUT) |
                                        __DRI_IMAGE_USE_BACKBUFFER |
                                        __DRI_IMAGE_USE_IMPLICIT_LAYOUT |
                                        (draw->is_protected_content ?

@@ -215,6 +215,21 @@ nvc0_buf_modifier_storage_type(struct pipe_screen *pscreen,
    return kind;
 }
 
+/* Only the GPU can read a compressed image on Tegra K1. So don't compress what
+ * is shared, unless it's a window that isn't shown directly. The X server gets
+ * the layout from the kernel, and copies it with the GPU.
+ */
+static bool
+nvc0_mt_can_compress(struct pipe_screen *pscreen, const struct pipe_resource *pt)
+{
+   if (nouveau_screen(pscreen)->device->chipset != 0xea)
+      return true;
+   if (pt->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET))
+      return false;
+   return !(pt->bind & PIPE_BIND_SHARED) ||
+          (pt->bind & PIPE_BIND_IMPLICIT_LAYOUT);
+}
+
 static uint32_t
 nvc0_mt_choose_storage_type(struct pipe_screen *pscreen,
                             const struct nv50_miptree *mt,
@@ -227,15 +242,15 @@ nvc0_mt_choose_storage_type(struct pipe_screen *pscreen,
    if (unlikely(mt->base.base.flags & NOUVEAU_RESOURCE_FLAG_LINEAR))
       return 0;
 
+   compressed = compressed && nvc0_mt_can_compress(pscreen, &mt->base.base);
+
    /* Blending and clears are limited by the memory bandwidth on Tegra K1, so
-    * use color reduction (C32_2CRA) for private 32-bit render targets. It isn't
+    * use color reduction (C32_2CRA) for 32-bit render targets. It isn't
     * lossy here, see nvc0_screen_create(). The kernel uses the uncompressed
     * kind if it can't compress.
     */
    if (compressed && !ms && nouveau_screen(pscreen)->device->chipset == 0xea &&
        (mt->base.base.bind & PIPE_BIND_RENDER_TARGET) &&
-       !(mt->base.base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
-                               PIPE_BIND_DISPLAY_TARGET)) &&
        !util_format_is_depth_or_stencil(mt->base.base.format) &&
        util_format_get_blocksizebits(mt->base.base.format) == 32)
       return 0xdb;
@@ -675,6 +690,10 @@ nvc0_miptree_decompress(struct nvc0_context *nvc0, struct nv50_miptree *mt)
    union nouveau_bo_config config = old->config;
    struct nv50_miptree next;
    unsigned l;
+
+   /* The buffers of windows are meant to be shared like this. */
+   if (pt->bind & PIPE_BIND_SHARED)
+      return;
 
    if (dev->chipset != 0xea || !config.nvc0.memtype || pt->nr_samples > 1 ||
        util_format_is_depth_or_stencil(pt->format))

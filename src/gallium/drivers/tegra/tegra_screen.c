@@ -235,6 +235,22 @@ static int tegra_screen_import_resource(struct tegra_screen *screen,
    return err;
 }
 
+static bool tegra_screen_can_share(struct tegra_screen *screen,
+                                   struct pipe_resource *resource)
+{
+   struct winsys_handle handle;
+
+   memset(&handle, 0, sizeof(handle));
+   handle.type = WINSYS_HANDLE_TYPE_FD;
+
+   if (!screen->gpu->resource_get_handle(screen->gpu, NULL, resource,
+                                         &handle, 0))
+      return false;
+
+   close(handle.handle);
+   return true;
+}
+
 static struct pipe_resource *
 tegra_screen_resource_create(struct pipe_screen *pscreen,
                              const struct pipe_resource *template)
@@ -276,6 +292,22 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
        * images without mipmaps.
        */
       resource->gpu = screen->gpu->resource_create(screen->gpu, template);
+
+      /*
+       * The buffer of a window can be compressed if the display doesn't read
+       * it. Older kernels can't share it then, so let the GPU driver pick a
+       * layout with a modifier there.
+       */
+      if (resource->gpu && (template->bind & PIPE_BIND_SHARED) &&
+          (template->bind & PIPE_BIND_IMPLICIT_LAYOUT) &&
+          !tegra_screen_can_share(screen, resource->gpu)) {
+         const uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+
+         screen->gpu->resource_destroy(screen->gpu, resource->gpu);
+         resource->gpu =
+            screen->gpu->resource_create_with_modifiers(screen->gpu, template,
+                                                        &modifier, 1);
+      }
    }
    if (!resource->gpu)
       goto free;
@@ -455,9 +487,22 @@ tegra_screen_resource_get_handle(struct pipe_screen *pscreen,
     * Import lazily if the handle was not created together with the resource.
     */
    if (handle->type == WINSYS_HANDLE_TYPE_KMS &&
-       presource->target != PIPE_BUFFER &&
-       tegra_resource_get_kms_handle(screen, context, resource, handle, usage))
+       presource->target != PIPE_BUFFER) {
+      if (tegra_resource_get_kms_handle(screen, context, resource, handle,
+                                        usage))
+         return true;
+
+      /*
+       * The display can't read compressed images. Only return the layout then:
+       * a handle of the GPU's device would name another buffer there.
+       */
+      if (!screen->gpu->resource_get_handle(screen->gpu,
+                                            context ? context->gpu : NULL,
+                                            resource->gpu, handle, usage))
+         return false;
+      handle->handle = 0;
       return true;
+   }
 
    return screen->gpu->resource_get_handle(screen->gpu,
                                            context ? context->gpu : NULL,
