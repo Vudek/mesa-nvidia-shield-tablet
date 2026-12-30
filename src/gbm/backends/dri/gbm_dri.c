@@ -827,8 +827,12 @@ gbm_dri_bo_import(struct gbm_device *gbm,
                           (int*)&bo->base.v0.height);
    dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_STRIDE,
                           (int*)&bo->base.v0.stride);
-   dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE,
-                          &bo->base.v0.handle.s32);
+
+   /* Most imported buffers are only used for rendering, but on Tegra the handle
+    * is one of the display's device, and importing them there takes them out of
+    * the GPU's L2. So gbm_bo_get_handle() asks for it if it's needed.
+    */
+   bo->base.v0.handle.u64 = 0;
 
    return &bo->base;
 }

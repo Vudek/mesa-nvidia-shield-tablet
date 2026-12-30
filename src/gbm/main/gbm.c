@@ -318,6 +318,10 @@ gbm_bo_get_device(struct gbm_bo *bo)
 GBM_EXPORT union gbm_bo_handle
 gbm_bo_get_handle(struct gbm_bo *bo)
 {
+   /* Backends can leave it out if it's expensive to get */
+   if (!bo->v0.handle.u64)
+      return bo->gbm->v0.bo_get_handle(bo, 0);
+
    return bo->v0.handle;
 }
 
