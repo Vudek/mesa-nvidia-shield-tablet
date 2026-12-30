@@ -545,18 +545,25 @@ nvc0_default_kick_notify(struct nouveau_context *context)
 /* A context looks up all of its resources again when it becomes the current
  * one, see nvc0_switch_pipe_context().
  */
+void
+nvc0_release_current_context(struct nvc0_screen *screen)
+{
+   simple_mtx_assert_locked(&screen->state_lock);
+
+   if (screen->cur_ctx) {
+      nvc0_batch_flush_locked(screen->cur_ctx);
+      nvc0_screen_save_state(screen);
+   }
+}
+
 static void
 nvc0_release_other_context(struct nouveau_context *ctx)
 {
    struct nvc0_context *nvc0 = nvc0_context(&ctx->pipe);
    struct nvc0_screen *screen = nvc0->screen;
 
-   simple_mtx_assert_locked(&screen->state_lock);
-
-   if (screen->cur_ctx && screen->cur_ctx != nvc0) {
-      nvc0_batch_flush_locked(screen->cur_ctx);
-      nvc0_screen_save_state(screen);
-   }
+   if (screen->cur_ctx != nvc0)
+      nvc0_release_current_context(screen);
 }
 
 static int

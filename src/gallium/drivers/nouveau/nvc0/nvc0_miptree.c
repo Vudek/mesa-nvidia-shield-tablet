@@ -490,6 +490,29 @@ nvc0_miptree_select_best_modifier(struct pipe_screen *pscreen,
    return prio_supported_mods[top_mod_slot];
 }
 
+static uint32_t
+nvc0_miptree_bo_flags(struct pipe_screen *pscreen,
+                      const struct nv50_miptree *mt)
+{
+   uint32_t bo_flags = mt->base.domain | NOUVEAU_BO_NOSNOOP;
+
+   /* GK20A stores GPU images in system memory. Request the coherent BO
+    * interface so Nouveau uses write-combined CPU mappings on this
+    * non-coherent SoC, instead of cleaning every image page at each submit.
+    * Keep CPU readback staging allocations cached.
+    */
+   if (nouveau_screen(pscreen)->device->chipset == 0xea &&
+       (bo_flags & NOUVEAU_BO_GART) &&
+       mt->base.base.usage != PIPE_USAGE_STAGING &&
+       nouveau_screen(pscreen)->drm->version >= 0x01000202)
+      bo_flags |= NOUVEAU_BO_COHERENT;
+
+   if (mt->base.base.bind & (PIPE_BIND_CURSOR | PIPE_BIND_DISPLAY_TARGET))
+      bo_flags |= NOUVEAU_BO_CONTIG;
+
+   return bo_flags;
+}
+
 struct pipe_resource *
 nvc0_miptree_create(struct pipe_screen *pscreen,
                     const struct pipe_resource *templ,
@@ -502,7 +525,6 @@ nvc0_miptree_create(struct pipe_screen *pscreen,
    bool compressed = drm->version >= 0x01000101;
    int ret;
    union nouveau_bo_config bo_config;
-   uint32_t bo_flags;
    unsigned pitch_align;
    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
 
@@ -590,22 +612,8 @@ nvc0_miptree_create(struct pipe_screen *pscreen,
    else
       mt->base.domain = NV_VRAM_DOMAIN(nouveau_screen(pscreen));
 
-   bo_flags = mt->base.domain | NOUVEAU_BO_NOSNOOP;
-
-   /* GK20A stores GPU images in system memory. Request the coherent BO
-    * interface so Nouveau uses write-combined CPU mappings on this
-    * non-coherent SoC, instead of cleaning every image page at each submit.
-    * Keep CPU readback staging allocations cached.
-    */
-   if (dev->chipset == 0xea && (bo_flags & NOUVEAU_BO_GART) &&
-       pt->usage != PIPE_USAGE_STAGING && drm->version >= 0x01000202)
-      bo_flags |= NOUVEAU_BO_COHERENT;
-
-   if (mt->base.base.bind & (PIPE_BIND_CURSOR | PIPE_BIND_DISPLAY_TARGET))
-      bo_flags |= NOUVEAU_BO_CONTIG;
-
-   ret = nouveau_bo_new(dev, bo_flags, 4096, mt->total_size, &bo_config,
-                        &mt->base.bo);
+   ret = nouveau_bo_new(dev, nvc0_miptree_bo_flags(pscreen, mt), 4096,
+                        mt->total_size, &bo_config, &mt->base.bo);
    if (ret) {
       FREE(mt);
       return NULL;
@@ -652,4 +660,58 @@ nvc0_miptree_surface_new(struct pipe_context *pipe,
    if (!ns)
       return NULL;
    return &ns->base;
+}
+
+/* The kernel can't share compressed BOs on Tegra, as only the GPU can read them.
+ * Move the contents to an uncompressed BO with the same layout.
+ */
+void
+nvc0_miptree_decompress(struct nvc0_context *nvc0, struct nv50_miptree *mt)
+{
+   struct pipe_screen *pscreen = &nvc0->screen->base.base;
+   struct nouveau_device *dev = nvc0->screen->base.device;
+   struct nouveau_bo *old = mt->base.bo;
+   const struct pipe_resource *pt = &mt->base.base;
+   union nouveau_bo_config config = old->config;
+   struct nv50_miptree next;
+   unsigned l;
+
+   if (dev->chipset != 0xea || !config.nvc0.memtype || pt->nr_samples > 1 ||
+       util_format_is_depth_or_stencil(pt->format))
+      return;
+
+   config.nvc0.memtype =
+      nvc0_choose_tiled_storage_type(pscreen, pt->format, 0, false);
+   if (config.nvc0.memtype == old->config.nvc0.memtype)
+      return;
+
+   next = *mt;
+   next.base.bo = NULL;
+   if (nouveau_bo_new(dev, nvc0_miptree_bo_flags(pscreen, mt), 4096,
+                      mt->total_size, &config, &next.base.bo))
+      return;
+   next.base.address = next.base.bo->offset;
+
+   for (l = 0; l <= pt->last_level; ++l) {
+      struct pipe_box box;
+
+      u_box_3d(0, 0, 0, u_minify(pt->width0, l), u_minify(pt->height0, l),
+               util_num_layers(pt, l), &box);
+      nvc0->base.pipe.resource_copy_region(&nvc0->base.pipe, &next.base.base,
+                                           l, 0, 0, 0, &mt->base.base, l,
+                                           &box);
+   }
+
+   simple_mtx_lock(&nvc0->screen->state_lock);
+   /* All contexts have to look up the BO again. */
+   nvc0_release_current_context(nvc0->screen);
+   nvc0_batch_flush_locked(nvc0);
+
+   mt->replaced_address = mt->base.address;
+   mt->base.address = next.base.address;
+   mt->base.bo = next.base.bo;
+   mt->base.status |= NOUVEAU_BUFFER_STATUS_GPU_WRITING;
+   simple_mtx_unlock(&nvc0->screen->state_lock);
+
+   nouveau_mm_bo_free(nvc0->base.fence, old, NULL);
 }

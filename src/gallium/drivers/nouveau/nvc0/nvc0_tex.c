@@ -453,9 +453,20 @@ nvc0_update_tic(struct nvc0_context *nvc0, struct nv50_tic_entry *tic,
                 struct nv04_resource *res)
 {
    uint64_t address = res->address;
-   if (res->base.target != PIPE_BUFFER)
-      return false;
-   address += tic->pipe.u.buf.offset;
+   if (res->base.target != PIPE_BUFFER) {
+      const struct nv50_miptree *mt = nv50_miptree(&res->base);
+      uint64_t offset;
+
+      if (likely(!mt->replaced_address))
+         return false;
+      offset = (tic->tic[1] | (uint64_t)(tic->tic[2] & 0xff) << 32) -
+               mt->replaced_address;
+      if (offset >= mt->total_size)
+         return false; /* it already has the current address */
+      address += offset;
+   } else {
+      address += tic->pipe.u.buf.offset;
+   }
    if (tic->tic[1] == (uint32_t)address &&
        (tic->tic[2] & 0xff) == address >> 32)
       return false;

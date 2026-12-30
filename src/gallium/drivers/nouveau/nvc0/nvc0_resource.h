@@ -59,6 +59,11 @@ nvc0_miptree_create(struct pipe_screen *pscreen,
                     const struct pipe_resource *tmp,
                     const uint64_t *modifiers, unsigned int count);
 
+struct nvc0_context;
+
+void
+nvc0_miptree_decompress(struct nvc0_context *, struct nv50_miptree *);
+
 bool
 nvc0_miptree_get_handle(struct pipe_screen *pscreen,
                         struct pipe_context *context,
